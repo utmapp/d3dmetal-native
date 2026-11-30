@@ -1643,20 +1643,30 @@ D3D11_BLEND_DESC narrow_blend_desc(const D3D11_BLEND_DESC1& d1, bool* lost_logic
     return d;
 }
 
-/* D3D11 shader creation: bytecode the framework's converter dies on is
- * given to it without what it dies on (dmn_dxbc.cpp). */
+/* D3D11 shader creation: the framework is given a private copy of the
+ * bytecode, without what its converter dies on (dmn_dxbc.cpp); bytecode
+ * that cannot be read unambiguously is refused (`refused`). */
 struct DmnShaderCode {
     const void* code;
     SIZE_T size;
     void* owned = nullptr;
+    bool refused = false;
     DmnShaderCode(const void* c, SIZE_T n) : code(c), size(n) {
-        if (c && dmn_dxbc_drop_nested_interface_calls(c, n, &owned)) {
-            code = owned;
+        if (!c)
+            return;
+        const int r = dmn_dxbc_drop_nested_interfaces(c, n, &owned);
+        if (r < 0) {
+            refused = true;
+            return;
+        }
+        code = owned;
+        if (r > 0 && memcmp(owned, c, n) != 0) {
             static std::atomic<bool> said{false};
             if (!said.exchange(true))
                 DMN_WARN("hooks: a shader calls through an interface from inside an "
-                         "interface method, which the framework cannot translate: "
-                         "the inner calls are dropped (said once)");
+                         "interface method or a subroutine, which the framework "
+                         "cannot translate: "
+                         "it is given the shader without its interfaces (said once)");
         }
     }
     ~DmnShaderCode() { free(owned); }
@@ -1670,6 +1680,8 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_Create##Stage##Shader(                     
     if (!orig)                                                                   \
         return E_FAIL;                                                           \
     const DmnShaderCode c(code, size);                                           \
+    if (c.refused)                                                               \
+        return E_INVALIDARG;                                                     \
     return orig(This, c.code, c.size, linkage, out);                             \
 }
 DMN_SHADER_HOOK(Vertex)
@@ -1689,6 +1701,8 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateGeometryShaderWithStreamOutput(
     if (!orig)
         return E_FAIL;
     const DmnShaderCode c(code, size);
+    if (c.refused)
+        return E_INVALIDARG;
     return orig(This, c.code, c.size, decl, entries, strides, num_strides, rasterized,
                 linkage, out);
 }
@@ -3405,11 +3419,28 @@ void patch_d3d12_queue(IUnknown* obj) {
  * the duration of one pipeline create. */
 struct DmnNormalizedStage {
     void* code = nullptr;
-    ~DmnNormalizedStage() { free(code); }
-    bool apply(D3D12_SHADER_BYTECODE& bc) {
+    void* dxbc = nullptr;
+    ~DmnNormalizedStage() {
+        free(code);
+        free(dxbc);
+    }
+    /* False with *refused for DXBC that cannot be read unambiguously. */
+    bool apply(D3D12_SHADER_BYTECODE& bc, bool* refused) {
         size_t n = 0;
-        if (!bc.pShaderBytecode ||
-            !dmn_dxil_inline_subroutines(bc.pShaderBytecode, bc.BytecodeLength,
+        if (!bc.pShaderBytecode)
+            return false;
+        /* DXBC goes through the same converter as on D3D11. */
+        const int r = dmn_dxbc_drop_nested_interfaces(bc.pShaderBytecode,
+                                                      bc.BytecodeLength, &dxbc);
+        if (r < 0) {
+            *refused = true;
+            return false;
+        }
+        if (r > 0) {
+            bc.pShaderBytecode = dxbc;
+            return true;
+        }
+        if (!dmn_dxil_inline_subroutines(bc.pShaderBytecode, bc.BytecodeLength,
                                          &code, &n))
             return false;
         bc.pShaderBytecode = code;
@@ -3432,11 +3463,13 @@ HRESULT STDMETHODCALLTYPE hook_d3d12_CreateGraphicsPipelineState(
     DmnNormalizedStage stages[5];
     if (desc) {
         norm = *desc;
-        bool changed = false;
+        bool changed = false, refused = false;
         D3D12_SHADER_BYTECODE* bcs[5] = {&norm.VS, &norm.PS, &norm.DS,
                                          &norm.HS, &norm.GS};
         for (int i = 0; i < 5; i++)
-            changed = stages[i].apply(*bcs[i]) || changed;
+            changed = stages[i].apply(*bcs[i], &refused) || changed;
+        if (refused)
+            return E_INVALIDARG;
         if (changed)
             desc = &norm;
     }
@@ -3453,8 +3486,11 @@ HRESULT STDMETHODCALLTYPE hook_d3d12_CreateComputePipelineState(
     DmnNormalizedStage cs;
     if (desc) {
         norm = *desc;
-        if (cs.apply(norm.CS))
+        bool refused = false;
+        if (cs.apply(norm.CS, &refused))
             desc = &norm;
+        if (refused)
+            return E_INVALIDARG;
     }
     return orig(This, desc, riid, out);
 }

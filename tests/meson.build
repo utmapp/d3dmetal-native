@@ -506,7 +506,8 @@ d3d11_interface_call = executable('d3d11-interface-call-test',
   dependencies: [directx_native_hdr])
 test('d3d11-interface-call', d3d11_interface_call, env: ['DMN_LOG=error'], timeout: 300)
 
-# The container walk of the interface-call rewrite, on malformed headers.
+# The interface-call rewrite: malformed container headers, and what it takes
+# out of the shaders of d3d11-interface-call.
 dxbc_container_test = executable('dxbc-container-test',
   'dxbc_container_test.cpp',
   include_directories: test_native_inc,
