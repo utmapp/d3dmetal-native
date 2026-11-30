@@ -43,6 +43,7 @@
 
 #include "d3dmetal_native.h"
 #include "dmn_d3d12_up.h"
+#include "dmn_dxbc.h"
 #include "dmn_dxil_reflect.h"
 #include "dmn_fence_d3d.h"
 #include "dmn_formats.h"
@@ -639,6 +640,21 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateTexture3D(ID3D11Device*, const D3D11_
     const D3D11_SUBRESOURCE_DATA*, ID3D11Texture3D**);
 HRESULT STDMETHODCALLTYPE hook_d3d11_CreateBuffer(ID3D11Device*, const D3D11_BUFFER_DESC*,
     const D3D11_SUBRESOURCE_DATA*, ID3D11Buffer**);
+HRESULT STDMETHODCALLTYPE hook_d3d11_CreateVertexShader(ID3D11Device*, const void*, SIZE_T,
+    ID3D11ClassLinkage*, ID3D11VertexShader**);
+HRESULT STDMETHODCALLTYPE hook_d3d11_CreateGeometryShader(ID3D11Device*, const void*, SIZE_T,
+    ID3D11ClassLinkage*, ID3D11GeometryShader**);
+HRESULT STDMETHODCALLTYPE hook_d3d11_CreateGeometryShaderWithStreamOutput(ID3D11Device*,
+    const void*, SIZE_T, const D3D11_SO_DECLARATION_ENTRY*, UINT, const UINT*, UINT, UINT,
+    ID3D11ClassLinkage*, ID3D11GeometryShader**);
+HRESULT STDMETHODCALLTYPE hook_d3d11_CreatePixelShader(ID3D11Device*, const void*, SIZE_T,
+    ID3D11ClassLinkage*, ID3D11PixelShader**);
+HRESULT STDMETHODCALLTYPE hook_d3d11_CreateHullShader(ID3D11Device*, const void*, SIZE_T,
+    ID3D11ClassLinkage*, ID3D11HullShader**);
+HRESULT STDMETHODCALLTYPE hook_d3d11_CreateDomainShader(ID3D11Device*, const void*, SIZE_T,
+    ID3D11ClassLinkage*, ID3D11DomainShader**);
+HRESULT STDMETHODCALLTYPE hook_d3d11_CreateComputeShader(ID3D11Device*, const void*, SIZE_T,
+    ID3D11ClassLinkage*, ID3D11ComputeShader**);
 HRESULT STDMETHODCALLTYPE hook_d3d11_CheckFormatSupport(ID3D11Device*, DXGI_FORMAT, UINT*);
 HRESULT STDMETHODCALLTYPE hook_d3d11_CheckMultisampleQualityLevels(ID3D11Device*, DXGI_FORMAT,
     UINT, UINT*);
@@ -798,6 +814,13 @@ DMN_HOOK_STATE(d3d11_CreateTexture2D1);
 DMN_HOOK_STATE(d3d11_CreateTexture1D);
 DMN_HOOK_STATE(d3d11_CreateTexture3D);
 DMN_HOOK_STATE(d3d11_CreateBuffer);
+DMN_HOOK_STATE(d3d11_CreateVertexShader);
+DMN_HOOK_STATE(d3d11_CreateGeometryShader);
+DMN_HOOK_STATE(d3d11_CreateGeometryShaderWithStreamOutput);
+DMN_HOOK_STATE(d3d11_CreatePixelShader);
+DMN_HOOK_STATE(d3d11_CreateHullShader);
+DMN_HOOK_STATE(d3d11_CreateDomainShader);
+DMN_HOOK_STATE(d3d11_CreateComputeShader);
 DMN_HOOK_STATE(d3d11_CheckFormatSupport);
 DMN_HOOK_STATE(d3d11_CheckFeatureSupport);
 DMN_HOOK_STATE(d3d11_CheckMultisampleQualityLevels);
@@ -1618,6 +1641,56 @@ D3D11_BLEND_DESC narrow_blend_desc(const D3D11_BLEND_DESC1& d1, bool* lost_logic
             break;
     }
     return d;
+}
+
+/* D3D11 shader creation: bytecode the framework's converter dies on is
+ * given to it without what it dies on (dmn_dxbc.cpp). */
+struct DmnShaderCode {
+    const void* code;
+    SIZE_T size;
+    void* owned = nullptr;
+    DmnShaderCode(const void* c, SIZE_T n) : code(c), size(n) {
+        if (c && dmn_dxbc_drop_nested_interface_calls(c, n, &owned)) {
+            code = owned;
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true))
+                DMN_WARN("hooks: a shader calls through an interface from inside an "
+                         "interface method, which the framework cannot translate: "
+                         "the inner calls are dropped (said once)");
+        }
+    }
+    ~DmnShaderCode() { free(owned); }
+};
+
+#define DMN_SHADER_HOOK(Stage)                                                   \
+HRESULT STDMETHODCALLTYPE hook_d3d11_Create##Stage##Shader(                      \
+        ID3D11Device* This, const void* code, SIZE_T size,                       \
+        ID3D11ClassLinkage* linkage, ID3D11##Stage##Shader** out) {              \
+    auto orig = DMN_ORIG(d3d11_Create##Stage##Shader, This);                     \
+    if (!orig)                                                                   \
+        return E_FAIL;                                                           \
+    const DmnShaderCode c(code, size);                                           \
+    return orig(This, c.code, c.size, linkage, out);                             \
+}
+DMN_SHADER_HOOK(Vertex)
+DMN_SHADER_HOOK(Geometry)
+DMN_SHADER_HOOK(Pixel)
+DMN_SHADER_HOOK(Hull)
+DMN_SHADER_HOOK(Domain)
+DMN_SHADER_HOOK(Compute)
+#undef DMN_SHADER_HOOK
+
+HRESULT STDMETHODCALLTYPE hook_d3d11_CreateGeometryShaderWithStreamOutput(
+        ID3D11Device* This, const void* code, SIZE_T size,
+        const D3D11_SO_DECLARATION_ENTRY* decl, UINT entries, const UINT* strides,
+        UINT num_strides, UINT rasterized, ID3D11ClassLinkage* linkage,
+        ID3D11GeometryShader** out) {
+    auto orig = DMN_ORIG(d3d11_CreateGeometryShaderWithStreamOutput, This);
+    if (!orig)
+        return E_FAIL;
+    const DmnShaderCode c(code, size);
+    return orig(This, c.code, c.size, decl, entries, strides, num_strides, rasterized,
+                linkage, out);
 }
 
 std::atomic<bool> g_blend_state1_broken{false};
@@ -3704,6 +3777,14 @@ extern "C" void dmn_hooks_after_d3d11_device(void* device) {
         DMN_PATCH(d0, ID3D11Device, CreateTexture1D, d3d11_CreateTexture1D);
         DMN_PATCH(d0, ID3D11Device, CreateTexture3D, d3d11_CreateTexture3D);
         DMN_PATCH(d0, ID3D11Device, CreateBuffer, d3d11_CreateBuffer);
+        DMN_PATCH(d0, ID3D11Device, CreateVertexShader, d3d11_CreateVertexShader);
+        DMN_PATCH(d0, ID3D11Device, CreateGeometryShader, d3d11_CreateGeometryShader);
+        DMN_PATCH(d0, ID3D11Device, CreateGeometryShaderWithStreamOutput,
+                  d3d11_CreateGeometryShaderWithStreamOutput);
+        DMN_PATCH(d0, ID3D11Device, CreatePixelShader, d3d11_CreatePixelShader);
+        DMN_PATCH(d0, ID3D11Device, CreateHullShader, d3d11_CreateHullShader);
+        DMN_PATCH(d0, ID3D11Device, CreateDomainShader, d3d11_CreateDomainShader);
+        DMN_PATCH(d0, ID3D11Device, CreateComputeShader, d3d11_CreateComputeShader);
         DMN_PATCH(d0, ID3D11Device, OpenSharedResource, d3d11_OpenSharedResource);
         /* Format capability reporting (dmn_formats.mm) — replaces D3DMetal's
          * all-bits-or-nothing answer. */

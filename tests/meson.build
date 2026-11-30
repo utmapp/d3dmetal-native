@@ -498,6 +498,22 @@ d3d11_variants = executable('d3d11-variants-test',
   dependencies: [directx_native_hdr])
 test('d3d11-variants', d3d11_variants, env: ['DMN_LOG=info'], timeout: 300)
 
+# Windowless: shaders which call through HLSL interfaces (DXBC fcall).
+d3d11_interface_call = executable('d3d11-interface-call-test',
+  'd3d11_interface_call_test.cpp',
+  include_directories: test_native_inc,
+  link_with: dmn_lib,
+  dependencies: [directx_native_hdr])
+test('d3d11-interface-call', d3d11_interface_call, env: ['DMN_LOG=error'], timeout: 300)
+
+# The container walk of the interface-call rewrite, on malformed headers.
+dxbc_container_test = executable('dxbc-container-test',
+  'dxbc_container_test.cpp',
+  include_directories: test_native_inc,
+  link_with: dmn_lib,
+  dependencies: [directx_native_hdr])
+test('dxbc-container', dxbc_container_test, timeout: 60)
+
 # Diagnostic probe (not a test): D3DMetal pool behaviour on release.
 pool_probe = executable('pool-probe',
   ['pool_probe.cpp', 'metal_alloc_size.mm'],
