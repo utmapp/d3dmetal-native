@@ -27,6 +27,8 @@
 #include <sys/proc_info.h>
 #include <sys/stat.h>
 #include <libproc.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -252,26 +254,62 @@ thread_local DmnShareArm t_arm = {};
  * (objc_storeWeak works without ARC), so the cache never extends a backing's
  * lifetime — a dead entry reads back nil and is replaced.
  *
- * Identity is the pshm_name from proc_pidfdinfo(PROC_PIDFDPSHMINFO): on macOS
- * every POSIX shm fd fstat()s as st_dev=0 st_ino=0, so an inode key would
- * hand unrelated objects at equal offsets the same MTLBuffer. The name
- * survives the immediate shm_unlink and is shared by every dup and every fd
- * received over SCM_RIGHTS. An fd that is neither a POSIX shm object nor a
- * real file (dmn_open_existing_heap_from_fd takes what it is given) is not
+ * Identity of a POSIX shm object is the pshm_name from
+ * proc_pidfdinfo(PROC_PIDFDPSHMINFO) together with the id of the VM object
+ * behind it. On macOS every POSIX shm fd fstat()s as st_dev=0 st_ino=0, and
+ * proc_pidfdinfo reports no inode or address either, so an inode key would
+ * hand unrelated objects at equal offsets the same MTLBuffer. The name alone
+ * is not unique: creators unlink it at once, and a sandboxed creator has only
+ * a few characters of it to spend (virglrenderer's anon_file gets 16 random
+ * bits inside the app group's 31-character budget), so two LIVE objects can
+ * carry the same name -- and the second import then aliased the first one's
+ * MTLBuffer: its writes went to one object while the GPU read the other.
+ * The VM object id (object_id_full from mach_vm_region_recurse over a one-page
+ * mapping of the fd)
+ * is the same for every mapping, dup and SCM_RIGHTS copy of one object and
+ * differs between objects that are alive at the same time; a cached buffer
+ * keeps its object alive, so a hit is always the same object. An fd whose
+ * object id cannot be read, and one that is neither a POSIX shm object nor a
+ * real file (dmn_open_existing_heap_from_fd takes what it is given), is not
  * cached at all: a private mapping per substitution, never a wrong alias. */
 struct AliasKey {
     std::string name; /* pshm_name, or "ino:<dev>:<ino>" for a real file */
+    uint64_t    obj;  /* VM object id of a POSIX shm object; 0 for a file */
     uint64_t    off;
     bool operator==(const AliasKey& o) const {
-        return off == o.off && name == o.name;
+        return off == o.off && obj == o.obj && name == o.name;
     }
 };
 struct AliasKeyHash {
     size_t operator()(const AliasKey& k) const {
-        return std::hash<std::string>()(k.name) * 31u ^
-               std::hash<uint64_t>()(k.off);
+        return (std::hash<std::string>()(k.name) * 31u ^
+                std::hash<uint64_t>()(k.off)) * 31u ^
+               std::hash<uint64_t>()(k.obj);
     }
 };
+
+/* The id of the VM object behind `fd`, read from a transient one-page
+ * read-only mapping. False when it cannot be mapped or queried. */
+bool shm_vm_object_id(int fd, uint64_t* out) {
+    const size_t pg = (size_t)getpagesize();
+    void* p = mmap(nullptr, pg, PROT_READ, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED)
+        return false;
+    mach_vm_address_t addr = (mach_vm_address_t)(uintptr_t)p;
+    mach_vm_size_t size = 0;
+    natural_t depth = 0;
+    vm_region_submap_info_data_64_t info = {};
+    mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+    const kern_return_t kr =
+        mach_vm_region_recurse(mach_task_self(), &addr, &size, &depth,
+                               (vm_region_recurse_info_t)&info, &cnt);
+    munmap(p, pg);
+    if (kr != KERN_SUCCESS || cnt < VM_REGION_SUBMAP_INFO_COUNT_64 ||
+        addr != (mach_vm_address_t)(uintptr_t)p || info.object_id_full == 0)
+        return false;
+    *out = info.object_id_full;
+    return true;
+}
 struct AliasSlot {
     id weak_buf = nil; /* managed via objc_storeWeak / objc_loadWeak */
 };
@@ -283,6 +321,13 @@ bool alias_key_of(int fd, uint64_t off, AliasKey* out) {
     const int n = proc_pidfdinfo(getpid(), fd, PROC_PIDFDPSHMINFO, &pi,
                                  sizeof pi);
     if (n >= (int)sizeof pi && pi.pshminfo.pshm_name[0]) {
+        if (!shm_vm_object_id(fd, &out->obj)) {
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true))
+                DMN_WARN("share: no VM object id for shm fd %d; its imports "
+                         "are not aliased (private mapping each)", fd);
+            return false; /* no identity: do not cache */
+        }
         out->name.assign(pi.pshminfo.pshm_name,
                          strnlen(pi.pshminfo.pshm_name,
                                  sizeof pi.pshminfo.pshm_name));
@@ -296,6 +341,7 @@ bool alias_key_of(int fd, uint64_t off, AliasKey* out) {
     snprintf(b, sizeof b, "ino:%llu:%llu", (unsigned long long)st.st_dev,
              (unsigned long long)st.st_ino);
     out->name = b;
+    out->obj = 0;
     out->off = off;
     return true;
 }
@@ -307,17 +353,15 @@ id<MTLBuffer> alias_cache_lookup(id<MTLDevice> device, int fd, uint64_t off,
     AliasKey key;
     if (!alias_key_of(fd, off, &key))
         return nil;
-    AliasSlot* slot;
-    {
+    id buf = nil;
+    /* objc_loadWeak returns +0 autoreleased: pin it, and let the pool drain
+     * after the lock (declared inside it) is released. The slot is only read
+     * under the lock: a store may sweep (free) it. */
+    @autoreleasepool {
         std::lock_guard<std::mutex> lk(g_alias_mtx);
         auto it = g_alias_cache.find(key);
-        if (it == g_alias_cache.end())
-            return nil;
-        slot = it->second;
-    }
-    id buf;
-    @autoreleasepool { /* objc_loadWeak returns +0 autoreleased; pin it */
-        buf = [objc_loadWeak(&slot->weak_buf) retain];
+        if (it != g_alias_cache.end())
+            buf = [objc_loadWeak(&it->second->weak_buf) retain];
     }
     if (!buf)
         return nil;
@@ -329,15 +373,41 @@ id<MTLBuffer> alias_cache_lookup(id<MTLDevice> device, int fd, uint64_t off,
     return b; /* +1 */
 }
 
+/* Every shm object gets its own key, and slots are not removed when their
+ * buffer dies, so a store drops the dead ones whenever the map has doubled
+ * since the last sweep. Caller holds the map's mutex inside an autorelease
+ * pool that drains only after the mutex is released: objc_loadWeak hands back
+ * autoreleased objects, and the drain may run a last release (and dealloc). */
+template <typename Map, typename Slot>
+void alias_map_sweep(Map& map, size_t& sweep_at, id Slot::*weak) {
+    if (map.size() < sweep_at)
+        return;
+    for (auto it = map.begin(); it != map.end();) {
+        Slot* slot = it->second;
+        if (objc_loadWeak(&(slot->*weak)) == nil) {
+            objc_storeWeak(&(slot->*weak), nil);
+            delete slot;
+            it = map.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    sweep_at = map.size() * 2 < 256 ? 256 : map.size() * 2;
+}
+size_t g_alias_sweep_at = 256;
+
 void alias_cache_store(int fd, uint64_t off, id<MTLBuffer> buf) {
     AliasKey key;
     if (!alias_key_of(fd, off, &key))
         return;
-    std::lock_guard<std::mutex> lk(g_alias_mtx);
-    AliasSlot*& slot = g_alias_cache[key];
-    if (!slot)
-        slot = new AliasSlot();
-    objc_storeWeak(&slot->weak_buf, buf);
+    @autoreleasepool { /* drains after the lock below is released */
+        std::lock_guard<std::mutex> lk(g_alias_mtx);
+        alias_map_sweep(g_alias_cache, g_alias_sweep_at, &AliasSlot::weak_buf);
+        AliasSlot*& slot = g_alias_cache[key];
+        if (!slot)
+            slot = new AliasSlot();
+        objc_storeWeak(&slot->weak_buf, buf);
+    }
 }
 
 /* == Texture-level aliasing ==============================================
@@ -359,6 +429,7 @@ struct TexSlot {
 };
 std::mutex g_tex_alias_mtx;
 std::unordered_map<AliasKey, TexSlot*, AliasKeyHash> g_tex_alias_cache;
+size_t g_tex_alias_sweep_at = 256;
 
 /* A live cached texture for this exact surface, +1, or nil. */
 id<MTLTexture> tex_alias_lookup(id<MTLDevice> device, int fd, uint64_t off,
@@ -367,20 +438,19 @@ id<MTLTexture> tex_alias_lookup(id<MTLDevice> device, int fd, uint64_t off,
     AliasKey key;
     if (!alias_key_of(fd, off, &key))
         return nil;
-    TexSlot* slot;
-    {
+    id tex = nil;
+    /* As alias_cache_lookup: the pool drains after the lock is released, and
+     * the slot is only read under the lock. A different view of the same
+     * bytes (format, size, stride) is not interchangeable. */
+    @autoreleasepool {
         std::lock_guard<std::mutex> lk(g_tex_alias_mtx);
         auto it = g_tex_alias_cache.find(key);
-        if (it == g_tex_alias_cache.end())
-            return nil;
-        slot = it->second;
-    }
-    if (slot->fmt != fmt || slot->w != w || slot->h != h ||
-        slot->stride != stride)
-        return nil; /* a different view of the same bytes is not interchangeable */
-    id tex;
-    @autoreleasepool {
-        tex = [objc_loadWeak(&slot->weak_tex) retain];
+        if (it != g_tex_alias_cache.end()) {
+            const TexSlot* slot = it->second;
+            if (slot->fmt == fmt && slot->w == w && slot->h == h &&
+                slot->stride == stride)
+                tex = [objc_loadWeak(&it->second->weak_tex) retain];
+        }
     }
     if (!tex)
         return nil;
@@ -398,15 +468,18 @@ void tex_alias_store(int fd, uint64_t off, id<MTLTexture> tex, uint32_t fmt,
     AliasKey key;
     if (!alias_key_of(fd, off, &key))
         return;
-    std::lock_guard<std::mutex> lk(g_tex_alias_mtx);
-    TexSlot*& slot = g_tex_alias_cache[key];
-    if (!slot)
-        slot = new TexSlot();
-    slot->fmt = fmt;
-    slot->w = w;
-    slot->h = h;
-    slot->stride = stride;
-    objc_storeWeak(&slot->weak_tex, tex);
+    @autoreleasepool { /* drains after the lock below is released */
+        std::lock_guard<std::mutex> lk(g_tex_alias_mtx);
+        alias_map_sweep(g_tex_alias_cache, g_tex_alias_sweep_at, &TexSlot::weak_tex);
+        TexSlot*& slot = g_tex_alias_cache[key];
+        if (!slot)
+            slot = new TexSlot();
+        slot->fmt = fmt;
+        slot->w = w;
+        slot->h = h;
+        slot->stride = stride;
+        objc_storeWeak(&slot->weak_tex, tex);
+    }
 }
 
 /* == Create-time zero-fill detection ======================================
