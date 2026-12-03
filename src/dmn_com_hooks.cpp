@@ -673,6 +673,9 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateRenderTargetView1(ID3D11Device3*,
 HRESULT STDMETHODCALLTYPE hook_d3d11_CreateUnorderedAccessView1(ID3D11Device3*,
     ID3D11Resource*, const D3D11_UNORDERED_ACCESS_VIEW_DESC1*,
     ID3D11UnorderedAccessView1**);
+HRESULT STDMETHODCALLTYPE hook_d3d11_CreateUnorderedAccessView(ID3D11Device*,
+    ID3D11Resource*, const D3D11_UNORDERED_ACCESS_VIEW_DESC*,
+    ID3D11UnorderedAccessView**);
 HRESULT STDMETHODCALLTYPE hook_d3d11_OpenSharedResource(ID3D11Device*, HANDLE, REFIID, void**);
 HRESULT STDMETHODCALLTYPE hook_d3d11_OpenSharedResource1(ID3D11Device1*, HANDLE, REFIID, void**);
 HRESULT STDMETHODCALLTYPE hook_d3d11_OpenSharedResourceByName(ID3D11Device1*, LPCWSTR, DWORD,
@@ -829,6 +832,7 @@ DMN_HOOK_STATE(d3d11_CreateBlendState1);
 DMN_HOOK_STATE(d3d11_CreateShaderResourceView1);
 DMN_HOOK_STATE(d3d11_CreateRenderTargetView1);
 DMN_HOOK_STATE(d3d11_CreateUnorderedAccessView1);
+DMN_HOOK_STATE(d3d11_CreateUnorderedAccessView);
 DMN_HOOK_STATE(d3d11_OpenSharedResource);
 DMN_HOOK_STATE(d3d11_OpenSharedResource1);
 DMN_HOOK_STATE(d3d11_OpenSharedResourceByName);
@@ -1837,6 +1841,36 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateRenderTargetView1(
     return hr;
 }
 
+/* A typed buffer UAV is a texture buffer the shader writes, and Metal
+ * cannot write every format it writes as a texture that way: D3DMetal makes
+ * a B8G8R8A8_UNORM one anyway, which Metal's API validation refuses ("cannot
+ * be written to from a shader").  D3D11 has one UAV_TYPED_STORE bit for
+ * textures and buffers, which such a format reports for its textures, so
+ * refuse the buffer view the way a driver refuses a format it lacks.  The
+ * buffer member sits at the same place in both descriptions. */
+static bool d3d11_buffer_uav_ok(D3D11_UAV_DIMENSION dim, DXGI_FORMAT format,
+                                UINT flags) {
+    if (dim != D3D11_UAV_DIMENSION_BUFFER || (flags & D3D11_BUFFER_UAV_FLAG_RAW) ||
+        dmn_format_buffer_uav_ok((uint32_t)format))
+        return true;
+    DMN_WARN("refusing a typed buffer UAV in DXGI format %d, which Metal cannot "
+             "write as a texture buffer", (int)format);
+    return false;
+}
+
+HRESULT STDMETHODCALLTYPE hook_d3d11_CreateUnorderedAccessView(
+        ID3D11Device* This, ID3D11Resource* res,
+        const D3D11_UNORDERED_ACCESS_VIEW_DESC* desc,
+        ID3D11UnorderedAccessView** out) {
+    auto orig = DMN_ORIG(d3d11_CreateUnorderedAccessView, This);
+    if (!orig)
+        return E_FAIL;
+    if (desc && !d3d11_buffer_uav_ok(desc->ViewDimension, desc->Format,
+                                     desc->Buffer.Flags))
+        return E_INVALIDARG;
+    return orig(This, res, desc, out);
+}
+
 HRESULT STDMETHODCALLTYPE hook_d3d11_CreateUnorderedAccessView1(
         ID3D11Device3* This, ID3D11Resource* res,
         const D3D11_UNORDERED_ACCESS_VIEW_DESC1* desc1,
@@ -1844,6 +1878,9 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateUnorderedAccessView1(
     auto orig = DMN_ORIG(d3d11_CreateUnorderedAccessView1, This);
     if (!orig)
         return E_FAIL;
+    if (desc1 && !d3d11_buffer_uav_ok(desc1->ViewDimension, desc1->Format,
+                                      desc1->Buffer.Flags))
+        return E_INVALIDARG;
     HRESULT hr = orig(This, res, desc1, out);
     if (hr != E_NOTIMPL)
         return hr;
@@ -3109,6 +3146,12 @@ HRESULT STDMETHODCALLTYPE hook_d3d12_CheckFeatureSupport(
                 s2 = 0;
             s1 &= ~kD3D11OnlySupport1;
             s2 &= ~kD3D11OnlySupport2;
+            /* D3D11's typed store also covers a format Metal writes as a
+             * texture only, its typed buffer UAVs refused at their create.
+             * D3D12's CreateUnorderedAccessView cannot refuse one, so here
+             * the bit stays with what a texture buffer can write. */
+            if (!dmn_format_buffer_uav_ok((uint32_t)info->Format))
+                s2 &= ~(uint32_t)D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
             UINT tiled = dmn_sparse_enabled() ? (s2 & D3D12_FORMAT_SUPPORT2_TILED) : 0;
             info->Support1 = (D3D12_FORMAT_SUPPORT1)(info->Support1 & s1);
             info->Support2 = (D3D12_FORMAT_SUPPORT2)((info->Support2 & s2) | tiled);
@@ -3822,6 +3865,8 @@ extern "C" void dmn_hooks_after_d3d11_device(void* device) {
         DMN_PATCH(d0, ID3D11Device, CreateDomainShader, d3d11_CreateDomainShader);
         DMN_PATCH(d0, ID3D11Device, CreateComputeShader, d3d11_CreateComputeShader);
         DMN_PATCH(d0, ID3D11Device, OpenSharedResource, d3d11_OpenSharedResource);
+        DMN_PATCH(d0, ID3D11Device, CreateUnorderedAccessView,
+                  d3d11_CreateUnorderedAccessView);
         /* Format capability reporting (dmn_formats.mm) — replaces D3DMetal's
          * all-bits-or-nothing answer. */
         DMN_PATCH(d0, ID3D11Device, CheckFormatSupport, d3d11_CheckFormatSupport);

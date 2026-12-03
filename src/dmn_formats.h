@@ -83,6 +83,13 @@ bool dmn_format_support(uint32_t dxgi_format, uint32_t* out_support);
  * UAV atomics, tiled). */
 bool dmn_format_support2(uint32_t dxgi_format, uint32_t* out_support2);
 
+/* False when the table knows Metal cannot write this format as a texture
+ * buffer, which a typed buffer UAV of it is: BGRA8Unorm, among others, is
+ * writable as a texture only, though D3D11 has one UAV_TYPED_STORE bit for
+ * both.  A format the table does not describe, and DXGI_FORMAT_UNKNOWN
+ * (raw and structured buffers), answer true. */
+bool dmn_format_buffer_uav_ok(uint32_t dxgi_format);
+
 /* False when the table knows Metal cannot carry `sample_count` samples of
  * this format: the format is not multisample-renderable, or the device does
  * not take the count.  A format the table does not describe is not its to

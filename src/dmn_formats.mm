@@ -1124,6 +1124,14 @@ bool dmn_format_msaa_ok(uint32_t dxgi_format, uint32_t sample_count) {
            (g_sample_counts & sample_count);
 }
 
+bool dmn_format_buffer_uav_ok(uint32_t dxgi_format) {
+    DmnFormatDesc desc;
+    if (dxgi_format == DXGI_FORMAT_UNKNOWN || !describe(dxgi_format, desc) ||
+        desc.pixel == MTLPixelFormatInvalid)
+        return true;
+    return (caps_for(desc.pixel) & (kCapBufferWrite | kCapBufferReadWrite)) != 0;
+}
+
 bool dmn_format_support2(uint32_t dxgi_format, uint32_t* out_support2) {
     constexpr uint32_t kAtomicBits =
         DMN_FMT_SUPPORT2_UAV_ATOMIC_ADD |
@@ -1148,7 +1156,12 @@ bool dmn_format_support2(uint32_t dxgi_format, uint32_t* out_support2) {
 
     if (caps & kCapBufferRead)
         support2 |= DMN_FMT_SUPPORT2_UAV_TYPED_LOAD;
-    if (caps & kCapBufferWrite)
+    /* One bit for textures and buffers alike: a typed UAV stores into a
+     * texture the format is shader-writable as, or into a texture buffer.
+     * BGRA8Unorm is writable as a texture but only readable as a texture
+     * buffer, and an SRV|RTV|UAV B8G8R8A8_UNORM texture is a common one;
+     * the formats D3D11 allows no typed UAV are taken off below. */
+    if (caps & (kCapBufferWrite | kCapWrite))
         support2 |= DMN_FMT_SUPPORT2_UAV_TYPED_STORE;
     if (caps & kCapBufferReadWrite)
         support2 |= DMN_FMT_SUPPORT2_UAV_TYPED_LOAD |

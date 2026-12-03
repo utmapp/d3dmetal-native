@@ -5,7 +5,7 @@
 // format fails against the unhooked path.  Also checks that CheckFeatureSupport
 // agrees with CheckFormatSupport (they are the same query in D3D11) and that
 // features we do not own still reach D3DMetal.
-#include <d3d11_2.h>
+#include <d3d11_3.h>
 #include <d3d12.h>
 #include "dmn_d3d12_up.h"
 #include <cstdio>
@@ -242,6 +242,66 @@ int main(){
                a.OutFormatSupport2,b.OutFormatSupport2);
     }
 
+    // A typed UAV of B8G8R8A8_UNORM is written as a texture, which Metal
+    // allows (its texture buffers only read BGRA8); the runtime refuses an
+    // SRV|RTV|UAV texture of it without UAV_TYPED_STORE.  The sRGB and X8
+    // variants stay without it: D3D11 allows them no typed UAV.
+    {
+        D3D11_FEATURE_DATA_FORMAT_SUPPORT2 a={DXGI_FORMAT_B8G8R8A8_UNORM,0};
+        D3D11_FEATURE_DATA_FORMAT_SUPPORT2 b={DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,0};
+        D3D11_FEATURE_DATA_FORMAT_SUPPORT2 c={DXGI_FORMAT_B8G8R8X8_UNORM,0};
+        expect(dev->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2,&a,sizeof(a))==S_OK,
+               "FORMAT_SUPPORT2 B8G8R8A8_UNORM answers");
+        expect(dev->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2,&b,sizeof(b))==S_OK,
+               "FORMAT_SUPPORT2 B8G8R8A8_UNORM_SRGB answers");
+        expect(dev->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2,&c,sizeof(c))==S_OK,
+               "FORMAT_SUPPORT2 B8G8R8X8_UNORM answers");
+        expect((a.OutFormatSupport2&D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE)!=0,
+               "B8G8R8A8_UNORM has UAV_TYPED_STORE");
+        expect((b.OutFormatSupport2&D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE)==0,
+               "B8G8R8A8_UNORM_SRGB lacks UAV_TYPED_STORE");
+        expect((c.OutFormatSupport2&D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE)==0,
+               "B8G8R8X8_UNORM lacks UAV_TYPED_STORE");
+        printf("FORMAT_SUPPORT2: B8G8R8A8_UNORM=0x%08x _SRGB=0x%08x B8G8R8X8=0x%08x\n",
+               a.OutFormatSupport2,b.OutFormatSupport2,c.OutFormatSupport2);
+    }
+
+    // The bit is the texture's: a typed buffer UAV of B8G8R8A8_UNORM would be
+    // a BGRA8Unorm texture buffer the shader writes, which Metal cannot do,
+    // and is refused through either create; one of R8G8B8A8_UNORM is made.
+    {
+        D3D11_BUFFER_DESC bd={};
+        bd.ByteWidth=256; bd.Usage=D3D11_USAGE_DEFAULT;
+        bd.BindFlags=D3D11_BIND_UNORDERED_ACCESS|D3D11_BIND_SHADER_RESOURCE;
+        Com<ID3D11Buffer> buf;
+        expect(dev->CreateBuffer(&bd,nullptr,&buf)==S_OK,"typed-UAV buffer created");
+        D3D11_UNORDERED_ACCESS_VIEW_DESC ud={};
+        ud.ViewDimension=D3D11_UAV_DIMENSION_BUFFER; ud.Buffer.NumElements=64;
+        ud.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+        {
+            Com<ID3D11UnorderedAccessView> v;
+            expect(dev->CreateUnorderedAccessView(buf.ptr(),&ud,&v)==S_OK,
+                   "R8G8B8A8_UNORM typed buffer UAV created");
+        }
+        ud.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
+        {
+            Com<ID3D11UnorderedAccessView> v;
+            HRESULT hr=dev->CreateUnorderedAccessView(buf.ptr(),&ud,&v);
+            expect(hr==E_INVALIDARG&&!v.ptr(),"B8G8R8A8_UNORM typed buffer UAV refused");
+            if(hr!=E_INVALIDARG) printf("     (hr=0x%08x)\n",(unsigned)hr);
+        }
+        Com<ID3D11Device3> d3;
+        if(SUCCEEDED(dev->QueryInterface(__uuidof(ID3D11Device3),(void**)&d3))){
+            D3D11_UNORDERED_ACCESS_VIEW_DESC1 ud1={};
+            ud1.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
+            ud1.ViewDimension=D3D11_UAV_DIMENSION_BUFFER; ud1.Buffer.NumElements=64;
+            Com<ID3D11UnorderedAccessView1> v;
+            HRESULT hr=d3->CreateUnorderedAccessView1(buf.ptr(),&ud1,&v);
+            expect(hr==E_INVALIDARG&&!v.ptr(),"B8G8R8A8_UNORM typed buffer UAV1 refused");
+            if(hr!=E_INVALIDARG) printf("     (hr=0x%08x)\n",(unsigned)hr);
+        }
+    }
+
     // A wrong-sized in-out struct is rejected, not read.
     {
         D3D11_FEATURE_DATA_FORMAT_SUPPORT fs={DXGI_FORMAT_R8G8B8A8_UNORM,0};
@@ -320,6 +380,14 @@ int main(){
             expect(!(s1&D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL),"D3D12 R32_TYPELESS is not depth-stencil");
             s12(DXGI_FORMAT_R32_UINT,&s1,&s2);
             expect(!(s2&D3D11_FORMAT_SUPPORT2_SHAREABLE),"D3D12 Support2 has no D3D11-only SHAREABLE");
+            // D3D12 cannot refuse a typed buffer UAV, so a format whose texture
+            // buffers Metal cannot write reports no typed store there.
+            expect(s12(DXGI_FORMAT_B8G8R8A8_UNORM,&s1,&s2)==S_OK&&
+                   !(s2&D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE),
+                   "D3D12 B8G8R8A8_UNORM has no UAV_TYPED_STORE");
+            expect(s12(DXGI_FORMAT_R8G8B8A8_UNORM,&s1,&s2)==S_OK&&
+                   (s2&D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE),
+                   "D3D12 R8G8B8A8_UNORM has UAV_TYPED_STORE");
 
             // A format D3DMetal cannot make is unsupported: E_FAIL, no bits.
             for(DXGI_FORMAT f : {DXGI_FORMAT_R8G8_B8G8_UNORM,DXGI_FORMAT_YUY2,DXGI_FORMAT_NV12}){
