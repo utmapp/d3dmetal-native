@@ -258,6 +258,14 @@ int main(){
                "FORMAT_SUPPORT2 B8G8R8X8_UNORM answers");
         expect((a.OutFormatSupport2&D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE)!=0,
                "B8G8R8A8_UNORM has UAV_TYPED_STORE");
+        // No typed UAV load: Metal documents no read_write BGRA8Unorm
+        // texture, and only reads it as a texture buffer.
+        expect((a.OutFormatSupport2&D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD)==0,
+               "B8G8R8A8_UNORM lacks UAV_TYPED_LOAD");
+        D3D11_FEATURE_DATA_FORMAT_SUPPORT2 r={DXGI_FORMAT_R8G8B8A8_UNORM,0};
+        expect(dev->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2,&r,sizeof(r))==S_OK&&
+               (r.OutFormatSupport2&D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD),
+               "R8G8B8A8_UNORM has UAV_TYPED_LOAD");
         expect((b.OutFormatSupport2&D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE)==0,
                "B8G8R8A8_UNORM_SRGB lacks UAV_TYPED_STORE");
         expect((c.OutFormatSupport2&D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE)==0,

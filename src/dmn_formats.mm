@@ -1154,7 +1154,11 @@ bool dmn_format_support2(uint32_t dxgi_format, uint32_t* out_support2) {
     const uint32_t caps = caps_for(desc.pixel);
     uint32_t support2 = 0;
 
-    if (caps & kCapBufferRead)
+    /* A typed UAV load reads a UAV the shader may also write: a format
+     * Metal only reads as a texture buffer (BGRA8Unorm) has none.  Metal
+     * documents no read_write access to BGRA8Unorm textures either, and
+     * D3D lists no typed UAV load of B8G8R8A8_UNORM. */
+    if ((caps & kCapBufferRead) && (caps & kCapBufferWrite))
         support2 |= DMN_FMT_SUPPORT2_UAV_TYPED_LOAD;
     /* One bit for textures and buffers alike: a typed UAV stores into a
      * texture the format is shader-writable as, or into a texture buffer.
