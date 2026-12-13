@@ -130,8 +130,6 @@ bool dmn_res_lookup_buffer_pod(IUnknown* res, dxn_shared_buffer* out);
  * lock the raiser already holds would self-deadlock. Falls back to the
  * plain call when the vtable is unpatched. */
 HRESULT dmn_hooks_f12_signal_orig(ID3D12Fence* fence, UINT64 value);
-HRESULT dmn_hooks_ctx_signal_orig(ID3D11DeviceContext4* c, ID3D11Fence* fence,
-                                  UINT64 value);
 
 /* GetCompletedValue / SetEventOnCompletion through the ORIGINAL methods: the
  * fence's OWN progress, without the shared-slot merge (or slot watcher) the

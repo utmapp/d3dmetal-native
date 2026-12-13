@@ -21,9 +21,9 @@
  * plus a view of the shared slot (dmn_fence.cpp). Reads merge the slot into
  * the local value (hooked GetCompletedValue / SetEventOnCompletion). A GPU
  * wait stays native; the hooked wait entry point arms a watcher thread that
- * raises the local fence when the slot arrives (D3D12: CPU Signal; D3D11:
- * context Signal under ID3D11Multithread protection — there is no CPU fence
- * signal in D3D11), releasing the wait. GPU signal-back also stays native; a
+ * raises the local fence when the slot arrives (D3D12: CPU Signal; D3D11: a
+ * CPU raise of the fence's event, dmn_fence_signal.cpp — a Signal on the
+ * waiting context would queue behind the wait), releasing the wait. GPU signal-back also stays native; a
  * watcher stores the value into the slot once the local fence completes it.
  * Watchers hold a reference on the imported fence, so import state (whose
  * lifetime is destruction-driven, like everything else) outlives them.
@@ -51,6 +51,7 @@
 #include "d3dmetal_native.h"
 #include "dmn_fence.h"
 #include "dmn_fence_d3d.h"
+#include "dmn_fence_signal.h"
 #include "dmn_hook.h"
 #include "dmn_log.h"
 #include "dmn_share.h"
@@ -344,13 +345,10 @@ struct ImportedFence {
     dmn_shared_fence_t view = nullptr;  /* our own mapping of the slot */
     dxn_shared_fence pod{};      /* fd = registry-owned dup (re-export +
                                            watcher views) */
-    std::mutex mtx;                     /* guards raised + d11mt */
+    std::mutex mtx;                     /* guards raised */
     uint64_t raised = 0;                /* highest value watcher-signaled into
                                            the local fence (Signal can rewind a
                                            fence; watchers must never) */
-    ID3D11Multithread* d11mt = nullptr; /* AddRef'd; a watcher signaling on the
-                                           immediate context races the app's
-                                           thread without it */
 };
 
 std::unordered_map<void*, ImportedFence*> g_import_reg; /* identity -> import;
@@ -410,16 +408,18 @@ void import_raise_d3d12(ImportedFence* imp, ID3D12Fence* f, UINT64 value) {
     }
 }
 
-void import_raise_d3d11(ImportedFence* imp, ID3D11DeviceContext4* c,
-                        ID3D11Fence* f, UINT64 value) {
+/* D3D11 has no CPU signal, and a Signal on the waiting context would be
+ * queued behind the very Wait it is to release: the local fence's event is
+ * raised from the CPU (dmn_fence_signal.cpp). */
+/* False when the fence has no event to raise (its capture failed). */
+bool import_raise_d3d11(ImportedFence* imp, ID3D11Fence* f, UINT64 value) {
     std::lock_guard<std::mutex> lk(imp->mtx);
-    if (value <= imp->raised || !imp->d11mt)
-        return;
-    imp->d11mt->Enter();
-    dmn_hooks_ctx_signal_orig(c, f, value);
-    c->Flush();
-    imp->d11mt->Leave();
+    if (value <= imp->raised)
+        return true;
+    if (FAILED(dmn_fence_signal_raise(f, value)))
+        return false;
     imp->raised = value;
+    return true;
 }
 
 /* Block until the fence ITSELF has completed `value`, through the original
@@ -577,8 +577,6 @@ void dmn_fd3d_fence_destroy(void* identity) {
             DMN_INFO("fence: destroyed producer identity=%p", identity);
         }
         if (imp) {
-            if (imp->d11mt)
-                imp->d11mt->Release();
             dmn_shared_fence_close(imp->view);
             if (imp->pod.fd >= 0)
                 close(imp->pod.fd);
@@ -923,27 +921,13 @@ void dmn_fd3d_before_queue_wait(ID3D12Fence* fence, UINT64 value) {
 void dmn_fd3d_before_ctx_wait(ID3D11DeviceContext4* c, ID3D11Fence* fence,
                               UINT64 value) {
     ImportedFence* imp = lookup_import(reinterpret_cast<IUnknown*>(fence));
-    if (!imp || imp->is_d3d12 || !c)
+    if (!imp || imp->is_d3d12)
         return;
-    {
-        std::lock_guard<std::mutex> lk(imp->mtx);
-        if (!imp->d11mt) {
-            ID3D11Multithread* mt = nullptr;
-            if (SUCCEEDED(c->QueryInterface(__uuidof(ID3D11Multithread),
-                                            reinterpret_cast<void**>(&mt))) && mt) {
-                mt->SetMultithreadProtected(TRUE);
-                imp->d11mt = mt;
-                DMN_INFO("fence: enabled ID3D11Multithread protection for "
-                         "imported-fence waits");
-            }
-        }
-        if (!imp->d11mt) {
-            DMN_WARN("fence: no ID3D11Multithread; imported-fence wait may stall");
-            return;
-        }
-    }
     if (dmn_shared_fence_get_completed(imp->view) >= value) {
-        import_raise_d3d11(imp, c, fence, value);
+        /* A fence whose event was not captured is raised the way the
+         * context orders: a Signal queued ahead of the Wait it releases. */
+        if (!import_raise_d3d11(imp, fence, value) && c)
+            c->Signal(fence, value);
         return;
     }
     dmn_shared_fence_t watch = dmn_shared_fence_open(&imp->pod);
@@ -951,13 +935,13 @@ void dmn_fd3d_before_ctx_wait(ID3D11DeviceContext4* c, ID3D11Fence* fence,
         DMN_WARN("fence: import wait watcher view failed; the wait may stall");
         return;
     }
-    c->AddRef();
     fence->AddRef();
-    std::thread([imp, c, fence, value, watch]() {
+    std::thread([imp, fence, value, watch]() {
         dmn_shared_fence_wait(watch, value, DXN_WAIT_INFINITE);
         dmn_shared_fence_close(watch);
-        import_raise_d3d11(imp, c, fence, value);
-        c->Release();
+        if (!import_raise_d3d11(imp, fence, value))
+            DMN_ERROR("fence: imported D3D11 fence has no event to raise; the "
+                      "wait stalls");
         fence->Release();
     }).detach();
 }

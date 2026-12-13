@@ -9,8 +9,9 @@
  * raise never lowers the fence, one fence's raise leaves another alone, and
  * a raise ahead of the Wait lets it straight through.  A fence made with a
  * distinctive initial value reads it back and is raised from it (the event
- * taken is the fence's own); raises of one fence from several threads at
- * once leave it at the highest.  Prints
+ * taken is the fence's own); a raise of a shared fence reaches the fence
+ * opened from it, and a Wait on that one lets its work go; raises of one
+ * fence from several threads at once leave it at the highest.  Prints
  * "FENCE11SIG: PASS".
  */
 
@@ -189,6 +190,32 @@ int main() {
             f->GetCompletedValue() != initial + 1)
             FAIL("raise from a distinctive initial value: %llx",
                  (unsigned long long)f->GetCompletedValue());
+    }
+
+    /* A raise of a shared fence reaches the fence opened from it, and a
+     * Wait on that one lets the work behind it go. */
+    {
+        Com<ID3D11Fence> shared, opened;
+        HANDLE h = nullptr;
+        if (FAILED(dev5->CreateFence(0, D3D11_FENCE_FLAG_SHARED,
+                                     __uuidof(ID3D11Fence), (void**)&shared)) ||
+            FAILED(shared->CreateSharedHandle(nullptr, 0, nullptr, &h)) || !h ||
+            FAILED(dev5->OpenSharedFence(h, __uuidof(ID3D11Fence),
+                                         (void**)&opened)) || !opened)
+            FAIL("shared fence");
+        dmn_shared_handle_close(h);
+        ctx4->Wait(opened.ptr(), 4);
+        ctx4->Signal(done.ptr(), 3);
+        ctx->Flush();
+        if (reached(done.ptr(), 3, 300))
+            FAIL("the Wait on the opened fence did not hold");
+        if (dmn_d3d11_fence_signal(shared.ptr(), 4) != S_OK)
+            FAIL("raise shared");
+        if (!reached(opened.ptr(), 4, 5000))
+            FAIL("the opened fence did not see the raise (%llu)",
+                 (unsigned long long)opened->GetCompletedValue());
+        if (!reached(done.ptr(), 3, 5000))
+            FAIL("the raise did not release the Wait on the opened fence");
     }
 
     /* Raises from several threads at once leave the fence at the highest. */

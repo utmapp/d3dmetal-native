@@ -616,6 +616,17 @@ import_shims = executable('import-shims-test',
                  dependency('appleframeworks', modules: ['Foundation', 'Metal'])])
 test('import-shims', import_shims, env: ['DMN_LOG=warn'], timeout: 120)
 
+# GPU-side wait on an imported fence from a D3D11 context: released by the
+# wait watcher when the producer's GPU writes the value, not by a Signal
+# queued behind the wait on the waiting context.
+fence_gpuwait_d3d11 = executable('fence-gpuwait-d3d11-test',
+  'fence_gpuwait_d3d11_test.cpp',
+  include_directories: test_native_inc,
+  link_with: dmn_lib,
+  dependencies: [directx_native_hdr])
+test('fence-gpuwait-d3d11', fence_gpuwait_d3d11, env: ['DMN_LOG=info'],
+     is_parallel: false, timeout: 300)
+
 # A CPU raise of a D3D11 fence (dmn_d3d11_fence_signal) releases work a
 # context Wait holds, and nothing else does.
 d3d11_fence_cpu_signal = executable('d3d11-fence-cpu-signal-test',

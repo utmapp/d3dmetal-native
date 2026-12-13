@@ -3826,12 +3826,6 @@ HRESULT dmn_hooks_f12_signal_orig(ID3D12Fence* fence, UINT64 value) {
     return orig ? orig(fence, value) : fence->Signal(value);
 }
 
-HRESULT dmn_hooks_ctx_signal_orig(ID3D11DeviceContext4* c, ID3D11Fence* fence,
-                                  UINT64 value) {
-    auto orig = DMN_ORIG(ctx_Signal, c);
-    return orig ? orig(c, fence, value) : c->Signal(fence, value);
-}
-
 UINT64 dmn_hooks_f11_completed_orig(ID3D11Fence* fence) {
     auto orig = DMN_ORIG(f11_GetCompletedValue, fence);
     return orig ? orig(fence) : fence->GetCompletedValue();
