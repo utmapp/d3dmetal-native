@@ -169,4 +169,17 @@ size_t dmn_share_page_align(size_t n);
  * CLOEXEC. -1 on failure. Also used by the exported-swapchain backend. */
 int dmn_share_anon_file(size_t size);
 
+/* == The MTLSharedEvent of a D3D11 fence (dmn_fence_signal.cpp) ========= */
+
+/* Between _begin and _end the first MTLSharedEvent whose signaledValue this
+ * thread reads is captured, with the value read: a D3D11 fence's
+ * GetCompletedValue reads its own.  _end returns it retained, or NULL, and
+ * says whether another event was read too. */
+void  dmn_share_event_capture_begin(void);
+void* dmn_share_event_capture_end(uint64_t* value, bool* several);
+void  dmn_share_event_release(void* event);
+/* setSignaledValue: to `value` unless the event is there already.  Not
+ * atomic: the caller serializes the raises of an event. */
+void  dmn_share_event_raise(void* event, uint64_t value);
+
 } /* extern "C" */

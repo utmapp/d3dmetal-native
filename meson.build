@@ -74,6 +74,7 @@ dmn_sources = files(
   'src/dmn_formats.mm',
   'src/dmn_fence.cpp',
   'src/dmn_fence_d3d.cpp',
+  'src/dmn_fence_signal.cpp',
   'src/dmn_kmtx.cpp',
   'src/dmn_com_hooks.cpp',
   'src/dmn_dxil_reflect.cpp',

@@ -615,3 +615,13 @@ import_shims = executable('import-shims-test',
   dependencies: [directx_native_hdr,
                  dependency('appleframeworks', modules: ['Foundation', 'Metal'])])
 test('import-shims', import_shims, env: ['DMN_LOG=warn'], timeout: 120)
+
+# A CPU raise of a D3D11 fence (dmn_d3d11_fence_signal) releases work a
+# context Wait holds, and nothing else does.
+d3d11_fence_cpu_signal = executable('d3d11-fence-cpu-signal-test',
+  'd3d11_fence_cpu_signal_test.cpp',
+  include_directories: test_native_inc,
+  link_with: dmn_lib,
+  dependencies: [directx_native_hdr])
+test('d3d11-fence-cpu-signal', d3d11_fence_cpu_signal, env: ['DMN_LOG=info'],
+     is_parallel: false, timeout: 120)

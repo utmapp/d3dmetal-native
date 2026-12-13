@@ -46,6 +46,7 @@
 #include "dmn_dxbc.h"
 #include "dmn_dxil_reflect.h"
 #include "dmn_fence_d3d.h"
+#include "dmn_fence_signal.h"
 #include "dmn_formats.h"
 #include "dmn_hook.h"
 #include "dmn_kmtx.h"
@@ -287,6 +288,7 @@ void evict_identity(void* id, int kind) {
         break;
     case EV_FENCE:
         dmn_fd3d_fence_destroy(id);
+        dmn_fence_signal_forget(id);
         break;
     case EV_UNSHARED:
         {
@@ -353,6 +355,27 @@ bool attach_evict_sentinel(IUnknown* obj, void* id, int kind) {
             DMN_WARN("hooks: identity=%p has no private-data interface; its "
                      "registry entry lives until process exit", id);
             return false;
+        }
+    }
+    /* Already tracked for this identity and kind (a fence is tracked when it
+     * is made, and again when it turns out to be shared): setting a second
+     * sentinel would release the first, which evicts. */
+    {
+        IUnknown* existing = nullptr;
+        UINT size = sizeof(existing);
+        const HRESULT got =
+            c11 ? c11->GetPrivateData(kDmnEvictGuid, &size, &existing)
+                : o12->GetPrivateData(kDmnEvictGuid, &size, &existing);
+        if (SUCCEEDED(got) && existing) {
+            auto* es = reinterpret_cast<EvictSentinel*>(existing);
+            const bool same = es->vtbl == g_sent_vtbl && es->identity == id &&
+                              es->kind == kind;
+            existing->Release();
+            if (same) {
+                if (c11) c11->Release();
+                if (o12) o12->Release();
+                return true;
+            }
         }
     }
     bool ok = false;
@@ -2116,12 +2139,23 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateFence(
     HRESULT hr = orig(This, initial, fwd, iid, out);
     if (FAILED(hr) || !out || !*out)
         return hr;
-    /* Only shared fences get a companion buffer; leave plain fences alone. */
-    if (!(flags & D3D11_FENCE_FLAG_SHARED))
-        return hr;
     ID3D11Fence* f = nullptr;
-    if (SUCCEEDED(reinterpret_cast<IUnknown*>(*out)->QueryInterface(
-            __uuidof(ID3D11Fence), reinterpret_cast<void**>(&f))) && f) {
+    if (FAILED(reinterpret_cast<IUnknown*>(*out)->QueryInterface(
+            __uuidof(ID3D11Fence), reinterpret_cast<void**>(&f))) || !f)
+        return hr;
+    /* Every fence can be raised from the CPU (dmn_d3d11_fence_signal): its
+     * event is taken now and kept until the fence is destroyed, which only
+     * the sentinel tells; without one the event is not kept at all, or a
+     * fence reusing the identity would inherit it. */
+    if (dmn_fence_signal_track(f, initial) &&
+        !attach_evict_sentinel(f, dmn_com_identity(f), EV_FENCE))
+        dmn_fence_signal_forget(dmn_com_identity(f));
+    /* Only shared fences get a companion buffer. */
+    if (!(flags & D3D11_FENCE_FLAG_SHARED)) {
+        f->Release();
+        return hr;
+    }
+    {
         if (dmn_fd3d_producer_create_d3d11(f, initial, (UINT)flags)) {
             /* Producer signal interception + export + slot-merged readback. */
             ID3D11DeviceContext* ctx = nullptr;

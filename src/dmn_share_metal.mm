@@ -2211,6 +2211,59 @@ id swz_dev_newqdesc(id self, SEL _cmd, id desc) {
     note_new_queue(q);
     return q;
 }
+/* == The MTLSharedEvent of a D3D11 fence ===================================
+ * D3DMetal keeps a D3D11 fence's value in an MTLSharedEvent and gives no way
+ * to it; a CPU raise of the fence is a setSignaledValue: on that event. The
+ * fence's GetCompletedValue reads the event's signaledValue, so a capture
+ * armed around that read on one thread takes the event (public API only). */
+thread_local bool     t_event_capture = false;
+thread_local id       t_event_captured = nil;
+thread_local uint64_t t_event_value = 0;
+thread_local bool     t_event_several = false;
+
+/* Every read of any event's signaledValue in the process comes through the
+ * swizzle, so it calls the original straight: one IMP when every swizzled
+ * event class has the same (the usual case), else (or before it is noted)
+ * the per-class lookup. */
+std::atomic<IMP>  g_event_value_orig{nullptr};
+std::atomic<bool> g_event_value_mixed{false};
+
+uint64_t swz_event_signaled_value(id self, SEL _cmd) {
+    IMP orig = g_event_value_orig.load(std::memory_order_acquire);
+    if (__builtin_expect(!orig || g_event_value_mixed.load(
+                                      std::memory_order_relaxed), 0))
+        orig = lookup_orig(object_getClass(self), _cmd);
+    const uint64_t v = orig ? ((uint64_t (*)(id, SEL))orig)(self, _cmd) : 0;
+    if (__builtin_expect(t_event_capture, 0)) {
+        if (!t_event_captured) {
+            t_event_captured = [self retain];
+            t_event_value = v;
+        } else if (t_event_captured != self) {
+            t_event_several = true;
+        }
+    }
+    return v;
+}
+
+void swizzle_shared_event_class(id<MTLDevice> device) {
+    id<MTLSharedEvent> probe = [device newSharedEvent];
+    if (!probe)
+        return;
+    static const SwizzleJob jobs[] = {
+        { @selector(signaledValue), (IMP)swz_event_signaled_value },
+    };
+    Class cls = object_getClass(probe);
+    install_swizzles(cls, jobs, sizeof(jobs) / sizeof(jobs[0]),
+                     "shared-event", /*memo=*/nullptr);
+    if (IMP orig = lookup_orig(cls, @selector(signaledValue))) {
+        IMP none = nullptr;
+        if (!g_event_value_orig.compare_exchange_strong(none, orig) &&
+            none != orig)
+            g_event_value_mixed.store(true);
+    }
+    [probe release];
+}
+
 /* Runs once per distinct device class at install time — no memo needed. */
 void swizzle_device_class(Class cls) {
     static const SwizzleJob jobs[] = {
@@ -2352,7 +2405,6 @@ void dmn_share_install_swizzles(void) {
         NSArray<id<MTLDevice>>* all = MTLCopyAllDevices();
         for (id<MTLDevice> d in all)
             note(d);
-        [all release];
         if (id<MTLDevice> def = MTLCreateSystemDefaultDevice()) {
             note(def);
             [def release];
@@ -2360,6 +2412,9 @@ void dmn_share_install_swizzles(void) {
 
         for (Class c : distinct)
             swizzle_device_class(c);
+        for (id<MTLDevice> d in all)
+            swizzle_shared_event_class(d);
+        [all release];
 
         /* The arm record is a single thread-local, disarmed on the first
          * texture creation, so it implicitly assumes ONE active device class.
@@ -2379,6 +2434,34 @@ void dmn_share_install_swizzles(void) {
                 DMN_ERROR("share:   Metal device class: %s", class_getName(c));
         }
     }
+}
+
+/* == The MTLSharedEvent of a D3D11 fence (dmn_share.h) ================== */
+
+void dmn_share_event_capture_begin(void) {
+    t_event_capture = true;
+    t_event_captured = nil;
+    t_event_value = 0;
+    t_event_several = false;
+}
+
+void* dmn_share_event_capture_end(uint64_t* value, bool* several) {
+    t_event_capture = false;
+    id ev = t_event_captured;
+    t_event_captured = nil;
+    *value = t_event_value;
+    *several = t_event_several;
+    return (void*)ev;
+}
+
+void dmn_share_event_release(void* event) {
+    [(id)event release];
+}
+
+void dmn_share_event_raise(void* event, uint64_t value) {
+    id<MTLSharedEvent> ev = (id<MTLSharedEvent>)event;
+    if (ev.signaledValue < value)
+        ev.signaledValue = value;
 }
 
 /* == plain mmap helpers (also used by dmn_fence.cpp / dmn_kmtx.cpp) ======= */

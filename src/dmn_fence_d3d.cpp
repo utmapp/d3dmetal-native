@@ -777,6 +777,10 @@ void dmn_fd3d_on_queue_signal(ID3D12Fence* fence, UINT64 value) {
         arm_signal_store(imp->view, fence, value);
 }
 
+void dmn_fd3d_defer(std::function<void()> job) {
+    reaper_enqueue(std::move(job));
+}
+
 void dmn_fd3d_on_cpu_signal(IUnknown* fence, UINT64 value) {
     dxn_shared_fence pod{};
     dmn_shared_fence_t view = nullptr;

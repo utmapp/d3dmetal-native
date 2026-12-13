@@ -21,6 +21,8 @@
 
 #pragma once
 
+#include <functional>
+
 #include <d3d11_4.h>
 #include <d3d12.h>
 
@@ -76,6 +78,10 @@ void dmn_fd3d_keepalive_d3d12(ID3D12Fence* fence, UINT64 value);
  * signal is immediately visible cross-process, so raise the shared slot now.
  * No-op for fences that are neither producers nor imports. */
 void dmn_fd3d_on_cpu_signal(IUnknown* fence, UINT64 value);
+
+/* Run `job` on the fence teardown reaper: outside every framework lock, for
+ * work a fence destructor (the eviction sentinel) must not do inline. */
+void dmn_fd3d_defer(std::function<void()> job);
 
 /* Merge the shared-slot value into a producer's or import's completed value.
  * Returns `from_fence` unchanged for foreign fences. */

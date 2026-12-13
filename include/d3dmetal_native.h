@@ -317,6 +317,18 @@ dmn_result dmn_shared_handle_close(void* handle);
  * with (dxn_embedder.h). */
 uint32_t dmn_native_abi_version(void);
 
+/* DXN_SYM_D3D11_FENCE_SIGNAL (dxn_embedder.h): raise `d3d11_fence` (an
+ * ID3D11Fence of this library, created, or imported from a DXN shared
+ * fence) to `value` from the CPU, never lowering it, so that GPU work an
+ * ID3D11DeviceContext4::Wait holds for the value goes on; a shared fence's
+ * importers (an imported one's producer) see the value too.  Raises of one
+ * fence are serialized; a GPU Signal of the fence landing while one is
+ * under way may be undone by it (D3DMetal's fence events can go down), so
+ * an embedder does not raise a fence a context also signals.  Returns an
+ * HRESULT: S_OK, or E_INVALIDARG for NULL or a fence this library has no
+ * event for. */
+int32_t dmn_d3d11_fence_signal(void* d3d11_fence, uint64_t value);
+
 /* == Imported placed-buffer heaps ======================================== */
 /* Import [offset, offset+size) of a shared-memory fd as an ID3D12Heap on
  * `device` (an ID3D12Device*). Buffers later placed on the returned heap via
