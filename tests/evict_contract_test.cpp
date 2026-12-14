@@ -6,6 +6,11 @@
  * contract for both APIs (stores the interface — i.e. actually AddRefs it,
  * not a stubbed S_OK — and releases it when the object dies).
  *
+ * GetPrivateData of such an interface hands out a reference of its own,
+ * which the caller releases (attach_evict_sentinel looks the sentinel up so
+ * and releases what it got): checked on a D3D11 and a D3D12 fence by the
+ * sentinel's own count.
+ *
  * There is no runtime re-probe; if a D3DMetal update ever breaks the
  * contract, this test fails — not the field.
  *
@@ -104,6 +109,38 @@ bool probe(IUnknown* victim, SetPDI set_pdi, const char* what) {
     return true;
 }
 
+/* GetPrivateData of an interface AddRefs what it returns: plant a counted
+ * sentinel, read it back, and compare its count before and after. */
+template <class SetPDI, class GetPD>
+bool getpd_addrefs(IUnknown* victim, SetPDI set_pdi, GetPD get_pd,
+                   const char* what) {
+    auto* hit = new std::atomic<bool>(false);
+    auto* s = new Sentinel{g_vtbl, {1}, hit};
+    if (FAILED(set_pdi(victim, reinterpret_cast<IUnknown*>(s)))) {
+        fprintf(stderr, "EVICT-CONTRACT: %s SetPrivateDataInterface FAILED\n",
+                what);
+        s_Release(s);
+        return false;
+    }
+    const ULONG before = s->refs.load(); /* ours + the slot's */
+    IUnknown* got = nullptr;
+    UINT size = sizeof(got);
+    const HRESULT hr = get_pd(victim, &size, &got);
+    const ULONG after = s->refs.load();
+    const bool ok = SUCCEEDED(hr) && got == reinterpret_cast<IUnknown*>(s) &&
+                    size == sizeof(got) && after == before + 1;
+    printf("EVICT-CONTRACT: %s GetPrivateData hr=0x%08x same=%d refs %u -> "
+           "%u\n", what, (unsigned)hr, got == reinterpret_cast<IUnknown*>(s),
+           (unsigned)before, (unsigned)after);
+    if (SUCCEEDED(hr) && got && after == before + 1)
+        got->Release();
+    s_Release(s); /* the slot keeps its own until the object dies */
+    if (!ok)
+        fprintf(stderr, "EVICT-CONTRACT: %s GetPrivateData does not hand out "
+                "a reference of its own\n", what);
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -142,6 +179,25 @@ int main() {
             c->Release();
             return hr;
         }, "D3D11 buffer");
+
+        Com<ID3D11Device5> dev5;
+        ID3D11Fence* fence = nullptr;
+        if (FAILED(dev->QueryInterface(__uuidof(ID3D11Device5),
+                                       (void**)&dev5)) ||
+            FAILED(dev5->CreateFence(0, D3D11_FENCE_FLAG_NONE,
+                                     __uuidof(ID3D11Fence), (void**)&fence)) ||
+            !fence) {
+            fprintf(stderr, "EVICT-CONTRACT: D3D11 CreateFence FAILED\n");
+            return 1;
+        }
+        ok11 &= getpd_addrefs(fence, [](IUnknown* v, IUnknown* s) {
+            return static_cast<ID3D11Fence*>(v)->SetPrivateDataInterface(
+                kProbeGuid, s);
+        }, [](IUnknown* v, UINT* size, IUnknown** out) {
+            return static_cast<ID3D11Fence*>(v)->GetPrivateData(kProbeGuid,
+                                                                size, out);
+        }, "D3D11 fence");
+        fence->Release();
     }
 
     {
@@ -158,6 +214,21 @@ int main() {
             fprintf(stderr, "EVICT-CONTRACT: CreateFence FAILED\n");
             return 1;
         }
+        ID3D12Fence* fence = nullptr;
+        if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE,
+                                    __uuidof(ID3D12Fence), (void**)&fence)) ||
+            !fence) {
+            fprintf(stderr, "EVICT-CONTRACT: CreateFence FAILED\n");
+            return 1;
+        }
+        const bool got12 = getpd_addrefs(fence, [](IUnknown* v, IUnknown* s) {
+            return static_cast<ID3D12Fence*>(v)->SetPrivateDataInterface(
+                kProbeGuid, s);
+        }, [](IUnknown* v, UINT* size, IUnknown** out) {
+            return static_cast<ID3D12Fence*>(v)->GetPrivateData(kProbeGuid,
+                                                                size, out);
+        }, "D3D12 fence");
+        fence->Release();
         ok12 = probe(victim, [](IUnknown* v, IUnknown* s) {
             ID3D12Object* o = nullptr;
             if (FAILED(v->QueryInterface(__uuidof(ID3D12Object),
@@ -166,7 +237,7 @@ int main() {
             HRESULT hr = o->SetPrivateDataInterface(kProbeGuid, s);
             o->Release();
             return hr;
-        }, "D3D12 fence");
+        }, "D3D12 fence") && got12;
     }
 
     if (!ok11 || !ok12) {
