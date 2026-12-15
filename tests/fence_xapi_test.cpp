@@ -1,5 +1,5 @@
 /*
- * Cross-API, cross-process shared fence round trip. One binary that forks:
+ * Cross-API, cross-process shared fence round trip. One binary re-execs itself:
  * the parent is the producer, the child is the consumer, and the fence POD +
  * its companion-buffer fd travel over a socketpair (SCM_RIGHTS). An argument
  * selects the direction:
@@ -227,9 +227,8 @@ int consumer_d11(int sock) {
         });
 }
 
-} // namespace
-
-namespace {
+constexpr const char* kConsumer11 = "--consumer-d11";
+constexpr const char* kConsumer12 = "--consumer-d12";
 bool g_d11_to_d12 = true;
 
 int producer_main(int sock) {
@@ -238,14 +237,16 @@ int producer_main(int sock) {
     return g_d11_to_d12 ? producer_d11(sock) : producer_d12(sock);
 }
 
-int consumer_main(int sock) {
-    if (dmn_init(nullptr) != DMN_SUCCESS)
-        return 1;
-    return g_d11_to_d12 ? consumer_d12(sock) : consumer_d11(sock);
-}
 } // namespace
 
 int main(int argc, char** argv) {
+    /* A re-exec has fresh globals, so pass the consumer API explicitly. */
+    if (argc == 3 && (!strcmp(argv[1], kConsumer11) || !strcmp(argv[1], kConsumer12))) {
+        if (dmn_init(nullptr) != DMN_SUCCESS)
+            return 1;
+        const int sock = atoi(argv[2]);
+        return !strcmp(argv[1], kConsumer12) ? consumer_d12(sock) : consumer_d11(sock);
+    }
     const char* dir = argc > 1 ? argv[1] : "d11d12";
     if (strcmp(dir, "d11d12") != 0 && strcmp(dir, "d12d11") != 0) {
         fprintf(stderr, "usage: %s <d11d12|d12d11>\n", argv[0]);
@@ -253,5 +254,6 @@ int main(int argc, char** argv) {
     }
     g_d11_to_d12 = strcmp(dir, "d11d12") == 0;
     printf("XFENCE: direction %s\n", dir);
-    return run_fork_pair("XFENCE", producer_main, consumer_main);
+    return run_exec_pair("XFENCE", argv[0], g_d11_to_d12 ? kConsumer12 : kConsumer11,
+                         producer_main);
 }

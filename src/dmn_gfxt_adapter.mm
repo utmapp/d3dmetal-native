@@ -25,6 +25,32 @@ LUID luid_from_registry_id(uint64_t reg) {
 
 } // namespace
 
+/* The converter in 4.0b4 build 2 rejects 64-bit UAV adds before a GPU is
+ * involved. The separate group-shared failure occurs later, in the Metal
+ * pipeline compiler, so limit that exclusion to the verified GPU and OS.
+ * Called only after device creation. The loaded framework is process-wide. */
+DmnAtomic64Limits dmn_atomic64_limits() {
+    static const DmnAtomic64Limits limits = []() -> DmnAtomic64Limits {
+        @autoreleasepool {
+            NSString* dir = [NSString stringWithUTF8String:dmn_framework_resources_dir().c_str()];
+            if (!dir.length) return {};
+            NSURL* version = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:@"version.plist"]];
+            NSDictionary* info = [NSDictionary dictionaryWithContentsOfURL:version error:nullptr];
+            if (![info[@"CFBundleVersion"] isEqual:@"4.0b4"] ||
+                ![info[@"BuildVersion"] isEqual:@"2"])
+                return {};
+
+            auto os = NSProcessInfo.processInfo.operatingSystemVersion;
+            id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();
+            bool affected = os.majorVersion == 27 && os.minorVersion == 3 &&
+                            os.patchVersion == 0 && [gpu.name isEqual:@"Apple M5"];
+            [gpu release];
+            return {true, affected};
+        }
+    }();
+    return limits;
+}
+
 DmnGFXTAdapter::~DmnGFXTAdapter() = default;
 
 uint32_t DmnGFXTAdapter::getAdapterLUIDs(LUID* outArray, size_t capacity) {

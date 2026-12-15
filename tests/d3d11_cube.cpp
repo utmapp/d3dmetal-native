@@ -18,6 +18,7 @@
  *   DMN_DUMP=path   write path.<frame>.ppm at each validation frame.
  */
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -26,6 +27,7 @@
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <thread>
 
 #include <d3dcompiler.h>
 #include <d3d11_1.h>
@@ -36,6 +38,7 @@
 #include "d3dmetal_native.h"
 #include "cocoa_window.h"
 #include "common/com.h"
+#include "common/compile.h"
 
 static const bool g_validate = std::getenv("DMN_VALIDATE") != nullptr;
 static const uint32_t g_maxFrames =
@@ -174,17 +177,9 @@ public:
     Com<ID3DBlob> vsBlob;
     Com<ID3DBlob> psBlob;
 
-    if (FAILED(D3DCompile(g_vertexShaderCode.data(), g_vertexShaderCode.size(),
-        "Vertex shader", nullptr, nullptr, "main", "vs_5_0", 0, 0, &vsBlob, nullptr))) {
-      std::cerr << "Failed to compile vertex shader" << std::endl;
+    if (!t_compile_dxbc("CUBE", g_vertexShaderCode, "Vertex shader", "main", "vs_5_0", vsBlob)
+     || !t_compile_dxbc("CUBE", g_pixelShaderCode, "Pixel shader", "main", "ps_5_0", psBlob))
       return;
-    }
-
-    if (FAILED(D3DCompile(g_pixelShaderCode.data(), g_pixelShaderCode.size(),
-        "Pixel shader", nullptr, nullptr, "main", "ps_5_0", 0, 0, &psBlob, nullptr))) {
-      std::cerr << "Failed to compile pixel shader" << std::endl;
-      return;
-    }
 
     if (FAILED(m_device->CreateVertexShader(vsBlob->GetBufferPointer(),
         vsBlob->GetBufferSize(), nullptr, &m_vs))
@@ -276,14 +271,14 @@ public:
 
     if (m_occluded) {
       HRESULT hr = m_swapChain->Present(0, DXGI_PRESENT_TEST);
-      m_occluded = hr == DXGI_STATUS_OCCLUDED;
-
-      if (m_occluded)
-        return true;
+      if (hr == DXGI_STATUS_OCCLUDED)
+        return waitForVisibility();
+      if (!checkFrame(hr, "Present(TEST)"))
+        return false;
     }
 
     if (!beginFrame())
-      return true;
+      return false;
 
     /* Deterministic tumble so validation frames are reproducible. */
     float t = float(m_frameTotal) * 0.02f;
@@ -295,7 +290,14 @@ public:
     Mat4 mvp = matMul(matMul(world, view), proj);
 
     D3D11_MAPPED_SUBRESOURCE sr = {};
-    m_context->Map(m_cbVs.ptr(), 0, D3D11_MAP_WRITE_DISCARD, 0, &sr);
+    if (!checkFrame(m_context->Map(m_cbVs.ptr(), 0, D3D11_MAP_WRITE_DISCARD, 0, &sr),
+                    "Map(constant buffer)"))
+      return false;
+    if (!sr.pData) {
+      m_context->Unmap(m_cbVs.ptr(), 0);
+      fprintf(stderr, "CUBE: Map(constant buffer) returned no data\n");
+      return false;
+    }
     memcpy(sr.pData, &mvp, sizeof(mvp));
     m_context->Unmap(m_cbVs.ptr(), 0);
 
@@ -314,10 +316,41 @@ public:
   }
 
 
-  bool validated() const {
-    return !g_validate || m_validatedB;
+private:
+  bool checkFrame(HRESULT hr, const char* operation) const {
+    if (hr == S_OK || (!g_validate && SUCCEEDED(hr)))
+      return true;
+    fprintf(stderr, "CUBE: frame %u %s FAILED hr=0x%08x\n",
+            m_frameTotal + 1, operation, (unsigned)hr);
+    return false;
   }
 
+  template<typename T>
+  bool checkFrame(HRESULT hr, const char* operation, const Com<T>& output) const {
+    if (!checkFrame(hr, operation))
+      return false;
+    if (output)
+      return true;
+    fprintf(stderr, "CUBE: frame %u %s returned no object (hr=0x%08x)\n",
+            m_frameTotal + 1, operation, (unsigned)hr);
+    return false;
+  }
+
+  /* Only a real Present resets the timeout. A successful visibility test
+   * alone does not guarantee that the next frame will be presented. */
+  bool waitForVisibility() {
+    using namespace std::chrono;
+    if (!m_occluded) {
+      m_occluded = true;
+      m_occludedSince = steady_clock::now();
+    }
+    if (g_validate && steady_clock::now() - m_occludedSince >= seconds(5)) {
+      fprintf(stderr, "CUBE: frame %u Present occluded for 5s\n", m_frameTotal + 1);
+      return false;
+    }
+    std::this_thread::sleep_for(milliseconds(10));
+    return true;
+  }
 
   bool beginFrame() {
     uint32_t newWindowSizeW = m_windowSizeW;
@@ -327,14 +360,11 @@ public:
     if (m_windowSizeW != newWindowSizeW || m_windowSizeH != newWindowSizeH) {
       m_context->ClearState();
 
-      DXGI_SWAP_CHAIN_DESC1 desc;
-      m_swapChain->GetDesc1(&desc);
-
-      if (FAILED(m_swapChain->ResizeBuffers(desc.BufferCount,
-          newWindowSizeW, newWindowSizeH, desc.Format, desc.Flags))) {
-        std::cerr << "Failed to resize back buffers" << std::endl;
+      DXGI_SWAP_CHAIN_DESC1 desc = {};
+      if (!checkFrame(m_swapChain->GetDesc1(&desc), "GetDesc1")
+       || !checkFrame(m_swapChain->ResizeBuffers(desc.BufferCount,
+            newWindowSizeW, newWindowSizeH, desc.Format, desc.Flags), "ResizeBuffers"))
         return false;
-      }
 
       m_windowSizeW = newWindowSizeW;
       m_windowSizeH = newWindowSizeH;
@@ -343,15 +373,11 @@ public:
     Com<ID3D11Texture2D> backBuffer;
     Com<ID3D11RenderTargetView> rtv;
 
-    if (FAILED(m_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer)))) {
-      std::cerr << "Failed to get swap chain back buffer" << std::endl;
+    if (!checkFrame(m_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer)),
+                    "GetBuffer", backBuffer)
+     || !checkFrame(m_device->CreateRenderTargetView(backBuffer.ptr(), nullptr, &rtv),
+                    "CreateRenderTargetView", rtv))
       return false;
-    }
-
-    if (FAILED(m_device->CreateRenderTargetView(backBuffer.ptr(), nullptr, &rtv))) {
-      std::cerr << "Failed to create render target view" << std::endl;
-      return false;
-    }
 
     D3D11_TEXTURE2D_DESC depthDesc = {};
     depthDesc.Width      = m_windowSizeW;
@@ -366,11 +392,11 @@ public:
     Com<ID3D11Texture2D> depthTex;
     Com<ID3D11DepthStencilView> dsv;
 
-    if (FAILED(m_device->CreateTexture2D(&depthDesc, nullptr, &depthTex))
-     || FAILED(m_device->CreateDepthStencilView(depthTex.ptr(), nullptr, &dsv))) {
-      std::cerr << "Failed to create depth buffer" << std::endl;
+    if (!checkFrame(m_device->CreateTexture2D(&depthDesc, nullptr, &depthTex),
+                    "CreateTexture2D(depth)", depthTex)
+     || !checkFrame(m_device->CreateDepthStencilView(depthTex.ptr(), nullptr, &dsv),
+                    "CreateDepthStencilView", dsv))
       return false;
-    }
 
     FLOAT clearColor[4] = { 0.10f, 0.10f, 0.15f, 1.0f };
     m_context->OMSetRenderTargets(1, &rtv, dsv.ptr());
@@ -398,15 +424,18 @@ public:
 
 
   bool endFrame() {
-    m_frameTotal++;
-
-    if (g_validate
-     && (m_frameTotal == kValidateFrameA || m_frameTotal == kValidateFrameB)
-     && !validateFrame())
+    const uint32_t frame = m_frameTotal + 1;
+    if (g_validate && (frame == kValidateFrameA || frame == kValidateFrameB)
+     && !validateFrame(frame))
       return false;
 
     HRESULT hr = m_swapChain->Present(1, 0);
-    m_occluded = hr == DXGI_STATUS_OCCLUDED;
+    if (hr == DXGI_STATUS_OCCLUDED)
+      return waitForVisibility();
+    if (!checkFrame(hr, "Present"))
+      return false;
+    m_occluded = false;
+    m_frameTotal = frame;
     return true;
   }
 
@@ -415,31 +444,39 @@ public:
    * distance 4, 60 degree fov) always covers the window center, so the
    * center pixel must be a saturated face color over the dark clear; the
    * face seen at frame 100 must differ from the one at frame 160. */
-  bool validateFrame() {
+  bool validateFrame(uint32_t frame) {
     Com<ID3D11Texture2D> backBuffer;
-    if (FAILED(m_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer)))) {
-      std::cerr << "VALIDATE: FAILED to get back buffer" << std::endl;
+    if (!checkFrame(m_swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer)),
+                    "GetBuffer(validation)", backBuffer))
+      return false;
+
+    D3D11_TEXTURE2D_DESC desc = {};
+    backBuffer->GetDesc(&desc);
+    if (desc.Width != m_windowSizeW || desc.Height != m_windowSizeH
+     || desc.Width <= 10 || desc.Height <= 10 || desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+      fprintf(stderr, "CUBE: unexpected backbuffer %ux%u fmt=%u\n",
+              desc.Width, desc.Height, (unsigned)desc.Format);
       return false;
     }
-
-    D3D11_TEXTURE2D_DESC desc;
-    backBuffer->GetDesc(&desc);
     desc.Usage          = D3D11_USAGE_STAGING;
     desc.BindFlags      = 0;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     desc.MiscFlags      = 0;
 
     Com<ID3D11Texture2D> staging;
-    if (FAILED(m_device->CreateTexture2D(&desc, nullptr, &staging))) {
-      std::cerr << "VALIDATE: FAILED to create staging texture" << std::endl;
+    if (!checkFrame(m_device->CreateTexture2D(&desc, nullptr, &staging),
+                    "CreateTexture2D(staging)", staging))
       return false;
-    }
 
     m_context->CopyResource(staging.ptr(), backBuffer.ptr());
 
     D3D11_MAPPED_SUBRESOURCE sr = {};
-    if (FAILED(m_context->Map(staging.ptr(), 0, D3D11_MAP_READ, 0, &sr))) {
-      std::cerr << "VALIDATE: FAILED to map staging texture" << std::endl;
+    if (!checkFrame(m_context->Map(staging.ptr(), 0, D3D11_MAP_READ, 0, &sr),
+                    "Map(staging)"))
+      return false;
+    if (!sr.pData || sr.RowPitch < desc.Width * 4) {
+      m_context->Unmap(staging.ptr(), 0);
+      fprintf(stderr, "CUBE: invalid staging map (row pitch %u)\n", sr.RowPitch);
       return false;
     }
 
@@ -454,7 +491,7 @@ public:
 
     if (const char* dump = std::getenv("DMN_DUMP")) {
       char path[512];
-      snprintf(path, sizeof(path), "%s.%u.ppm", dump, m_frameTotal);
+      snprintf(path, sizeof(path), "%s.%u.ppm", dump, frame);
       if (FILE* f = fopen(path, "wb")) {
         fprintf(f, "P6\n%u %u\n255\n", m_windowSizeW, m_windowSizeH);
         for (uint32_t y = 0; y < m_windowSizeH; y++) {
@@ -466,7 +503,7 @@ public:
           }
         }
         fclose(f);
-        printf("CUBE: frame %u dumped to %s\n", m_frameTotal, path);
+        printf("CUBE: frame %u dumped to %s\n", frame, path);
       }
     }
 
@@ -477,18 +514,19 @@ public:
 
     /* Clear is (0.10, 0.10, 0.15) -> roughly (26, 26, 38). */
     uint8_t cr = corner >> 16, cg = corner >> 8, cb = corner;
-    bool cornerOk = cr < 60 && cg < 60 && cb < 60;
+    bool cornerOk = std::abs(cr - 26) <= 1 && std::abs(cg - 26) <= 1 &&
+                    std::abs(cb - 38) <= 1 && (corner >> 24) == 255;
     bool centerOk = maxc > 200 && (maxc - minc) > 120;
 
     printf("CUBE: frame %u center=(%u,%u,%u) corner=(%u,%u,%u) %s%s\n",
-           m_frameTotal, r, g, b, cr, cg, cb,
+           frame, r, g, b, cr, cg, cb,
            centerOk ? "" : "[center not a face color] ",
            cornerOk ? "" : "[corner not clear color]");
 
     if (!centerOk || !cornerOk)
       return false;
 
-    if (m_frameTotal == kValidateFrameA) {
+    if (frame == kValidateFrameA) {
       m_colorA = center;
       return true;
     }
@@ -501,12 +539,7 @@ public:
     printf("CUBE: face color delta |frame%u - frame%u| = %u -> %s\n",
            kValidateFrameA, kValidateFrameB, dist,
            spun ? "spinning" : "NOT spinning");
-    if (!spun)
-      return false;
-
-    m_validatedB = true;
-    printf("CUBE: PASS\n");
-    return true;
+    return spun;
   }
 
 
@@ -534,15 +567,13 @@ public:
     m_frameCount = 0;
   }
 
-private:
-
   cocoa_window_t*               m_cocoaWindow;
   HWND                          m_window;
   uint32_t                      m_windowSizeW = 800;
   uint32_t                      m_windowSizeH = 600;
   bool                          m_initialized = false;
   bool                          m_occluded = false;
-  bool                          m_validatedB = false;
+  std::chrono::steady_clock::time_point m_occludedSince = {};
   uint32_t                      m_colorA = 0;
 
   Com<ID3D11Device1>            m_device;
@@ -606,12 +637,22 @@ int main(int argc, char** argv) {
         break;
     }
 
-    if (!app.validated())
-      ret = 1;
+    if (!ret && g_validate) {
+      const uint32_t required = std::max(kValidateFrameB, g_maxFrames);
+      if (app.frameTotal() < required) {
+        fprintf(stderr, "CUBE: only %u frames presented, validation requires %u\n",
+                app.frameTotal(), required);
+        ret = 1;
+      } else {
+        printf("CUBE: presented %u frames\n", app.frameTotal());
+      }
+    }
   }
 
   dmn_window_destroy(dmnWindow);
   cocoa_window_destroy(window);
   cocoa_app_shutdown();
+  if (!ret && g_validate)
+    printf("CUBE: PASS\n");
   return ret;
 }

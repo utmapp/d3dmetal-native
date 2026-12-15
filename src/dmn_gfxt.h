@@ -6,7 +6,8 @@
  * Plain C++ declarations (Objective-C objects held as void*) so both
  * .cpp and .mm translation units can include this header.
  *
- * Interface versions mirror the ones libd3dshared.dylib reports.
+ * Each interface advertises the version implemented here. A newer
+ * framework may request a later version during initialization.
  */
 
 #pragma once
@@ -88,6 +89,8 @@ public:
 
 class DmnGFXTAllocation final : public GFXTAllocationInterface {
 public:
+    /* GPTK 4.0b4 requests v3. Its Wine host has an additional
+     * queryAllocationSize slot after allocateBytesFromImage. */
     GFXTInterfaceVersion Version() const override { return GFXT_INTERFACE_VERSION(2); }
     ~DmnGFXTAllocation() override;
     void* allocateBytesFromNewPages(size_t bytes) override;

@@ -26,12 +26,28 @@
 /* == Member-pointer -> vtable slot (Itanium C++ ABI) ======================= */
 template <class F>
 size_t dmn_vindex(F m) {
-    static_assert(sizeof(F) == 2 * sizeof(void*),
+    uintptr_t words[2];
+    static_assert(sizeof(F) == sizeof(words),
                   "unexpected pointer-to-member-function representation");
-    union { F fn; uintptr_t w[2]; } u;
-    u.fn = m;
-    /* For a virtual function, w[0] == vtable byte offset + 1. */
-    return (u.w[0] - 1) / sizeof(void*);
+    std::memcpy(words, &m, sizeof(words));
+
+#if defined(__aarch64__)
+    /* The ARM variant puts the virtual bit in the adjustment word.
+     * The first word is the byte offset, including zero for QueryInterface. */
+    if (!(words[1] & 1))
+        __builtin_trap();
+    const uintptr_t offset = words[0];
+#elif defined(__x86_64__)
+    /* The standard Itanium representation tags the byte offset itself. */
+    if (!(words[0] & 1))
+        __builtin_trap();
+    const uintptr_t offset = words[0] - 1;
+#else
+#error "Unsupported COM member-pointer ABI"
+#endif
+    if (offset % sizeof(void*))
+        __builtin_trap();
+    return offset / sizeof(void*);
 }
 
 /* == One hooked method ===================================================== */

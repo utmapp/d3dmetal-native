@@ -1,0 +1,27 @@
+{
+  "packed-sample": [
+    "PACKEDSAMPLE: B4G4R4A4  texel 0xfb48 -> rgba bb 44 88 ff (want bb 44 88 ff) OK",
+    "PACKEDSAMPLE: B5G6R5    texel 0xc210 -> rgba c5 41 84 ff (want c6 41 84 ff) OK",
+    "PACKEDSAMPLE: B5G5R5A1  texel 0xe110 -> rgba c5 42 84 ff (want c6 42 84 ff) OK"
+  ],
+  "packed-rt": [
+    "PACKEDRT: B8G8R8A8  pixel=0xffbf4080 matches the clear colour",
+    "PACKEDRT: B4G4R4A4  not advertised as a render target; skipped",
+    "PACKEDRT: B5G6R5    pixel=0xba10 matches the clear colour",
+    "PACKEDRT: B5G5R5A1  pixel=0xdd10 matches the clear colour"
+  ],
+  "rgb9e5-uav": [
+    "RGB9E5UAV: support 0x02e6d3f0 (want 0x0264c000) support2 0x000002c0 (want 0x000000c0) OK",
+    "RGB9E5UAV: texture load -> (0.5 2 0 1) OK",
+    "RGB9E5UAV: texture store -> 0x80000100 (1 0 0) 0x94002000 (0 0.25 4) OK",
+    "RGB9E5UAV: buffer  load -> (0.5 2 0 1) OK",
+    "RGB9E5UAV: buffer  store -> 0x80000100 (1 0 0) 0x94002000 (0 0.25 4) OK"
+  ],
+  "format-caps": [
+    "FORMAT_SUPPORT2: R32_UINT=0x000006ff BC3_UNORM=0x00000200"
+  ],
+  "shared-srv-sample": [
+    "SRVSAMPLE: blit  readback BGRA=c2407fff (expect c2407fff)",
+    "SRVSAMPLE: shader sample BGRA=c2407fff (expect c2407fff)"
+  ]
+}

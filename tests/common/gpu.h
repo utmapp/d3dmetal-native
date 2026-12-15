@@ -34,6 +34,33 @@
 #error "define T_TAG before including common/gpu.h"
 #endif
 
+/* Device removal returns UINT64_MAX, which would satisfy any ordinary wait. */
+static inline bool t_gpu_signal_and_wait_d3d12(ID3D12CommandQueue* queue,
+                                               ID3D12Fence* fence,
+                                               uint64_t target, unsigned ms) {
+    const HRESULT hr = queue->Signal(fence, target);
+    if (FAILED(hr)) {
+        fprintf(stderr, T_TAG ": D3D12 Signal(%llu) failed 0x%08x\n",
+                (unsigned long long)target, (unsigned)hr);
+        return false;
+    }
+    const uint64_t deadline = now_ms() + ms;
+    while (now_ms() < deadline) {
+        const uint64_t completed = fence->GetCompletedValue();
+        if (completed == UINT64_MAX) {
+            fprintf(stderr, T_TAG ": D3D12 device removed waiting for %llu\n",
+                    (unsigned long long)target);
+            return false;
+        }
+        if (completed >= target)
+            return true;
+        sleep_ms(1);
+    }
+    fprintf(stderr, T_TAG ": D3D12 queue did not retire signal %llu within %u ms\n",
+            (unsigned long long)target, ms);
+    return false;
+}
+
 /* D3D12: signal a fresh fence on the queue and wait for it. Deliberately a
  * fence this call owns — a fence the caller has been hammering may be held up
  * for reasons of its own. */
@@ -48,23 +75,8 @@ static inline bool t_gpu_queue_alive_d3d12(ID3D12Device* dev,
         fprintf(stderr, T_TAG ": queue liveness check could not create a fence\n");
         return false;
     }
-    bool alive = false;
-    if (SUCCEEDED(queue->Signal(f, 1))) {
-        const uint64_t deadline = now_ms() + ms;
-        while (now_ms() < deadline) {
-            if (f->GetCompletedValue() >= 1) {
-                alive = true;
-                break;
-            }
-            sleep_ms(2);
-        }
-    }
+    const bool alive = t_gpu_signal_and_wait_d3d12(queue, f, 1, ms);
     f->Release();
-    if (!alive)
-        fprintf(stderr, T_TAG ": the D3D12 command queue did not retire a "
-                "trivial signal within %u ms — it is wedged (a command buffer "
-                "referencing a freed shared backing kills the whole queue)\n",
-                ms);
     return alive;
 }
 
@@ -90,12 +102,15 @@ static inline bool t_gpu_queue_alive_d3d11(ID3D11Device* dev,
     while (now_ms() < deadline) {
         BOOL done = FALSE;
         HRESULT hr = ctx->GetData(q, &done, sizeof(done), 0);
-        if (hr == S_OK) {
+        if (hr == S_OK && done) {
             alive = true;
             break;
         }
-        if (FAILED(hr))
-            break;
+        if (FAILED(hr)) {
+            fprintf(stderr, T_TAG ": D3D11 event query failed 0x%08x\n", (unsigned)hr);
+            q->Release();
+            return false;
+        }
         sleep_ms(2);
     }
     q->Release();

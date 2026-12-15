@@ -50,7 +50,7 @@ bool dmn_fd3d_export(IUnknown* fence, dxn_shared_fence* out);
  * producer's slot store rides its helper queue; a D3D11 producer's, and every
  * import's signal-back, waits for the fence's own completion of the value. */
 void dmn_fd3d_after_ctx_signal(ID3D11Fence* fence, UINT64 value);
-void dmn_fd3d_on_queue_signal(ID3D12Fence* fence, UINT64 value);
+HRESULT dmn_fd3d_on_queue_signal(ID3D12Fence* fence, UINT64 value);
 
 /* Hold a reference to a fence that was just signalled until the GPU reaches the
  * value, then drop it — the deferred destruction the D3D runtime owes a
@@ -63,14 +63,14 @@ void dmn_fd3d_on_queue_signal(ID3D12Fence* fence, UINT64 value);
  * entitled to Signal a fence and drop it immediately, so the reference has to
  * come from somewhere; earlier versions hold it themselves and are unaffected.
  *
- * Completed entries are reaped on each call, so the list holds only signals the
- * GPU has not caught up with. A D3D11 context batches, so a signal does not
+ * Completed entries are reaped on each call and by the teardown worker.
+ * D3D12 also records the helper marker in dmn_fd3d_on_queue_signal.
+ * A D3D11 context batches, so a signal does not
  * retire until something submits it: past a small bound the context is flushed
  * (which the runtime may do on its own at any time) rather than holding every
  * fence an app signalled without ever flushing. */
 void dmn_fd3d_keepalive_d3d11(ID3D11DeviceContext4* ctx,
                               ID3D11Fence* fence, UINT64 value);
-void dmn_fd3d_keepalive_d3d12(ID3D12Fence* fence, UINT64 value);
 
 /* CPU ID3D12Fence::Signal interception (after a successful orig): Windows CPU
  * signal is immediately visible cross-process, so raise the shared slot now.
@@ -124,6 +124,8 @@ bool dmn_res_lookup_buffer_pod(IUnknown* res, dxn_shared_buffer* out);
  * lock the raiser already holds would self-deadlock. Falls back to the
  * plain call when the vtable is unpatched. */
 HRESULT dmn_hooks_f12_signal_orig(ID3D12Fence* fence, UINT64 value);
+HRESULT dmn_hooks_queue_signal_orig(ID3D12CommandQueue* queue,
+                                    ID3D12Fence* fence, UINT64 value);
 HRESULT dmn_hooks_ctx_signal_orig(ID3D11DeviceContext4* c, ID3D11Fence* fence,
                                   UINT64 value);
 

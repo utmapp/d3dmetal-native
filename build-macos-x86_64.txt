@@ -1,5 +1,6 @@
 # Meson cross file: build x86_64 binaries on any Mac (Apple Silicon hosts
-# run them under Rosetta 2). REQUIRED — D3DMetal.framework is x86_64-only.
+# run them under Rosetta 2). Use for Intel-only frameworks or to compare
+# the x86_64 and experimental ARM64 builds with a universal framework.
 #
 #   meson setup build --cross-file build-macos-x86_64.txt
 

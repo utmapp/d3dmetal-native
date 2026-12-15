@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 #include <vector>
 #include <unordered_set>
@@ -45,6 +46,7 @@
 #include "dmn_d3d12_up.h"
 #include "dmn_dxil_reflect.h"
 #include "dmn_fence_d3d.h"
+#include "dmn_fence_diag.h"
 #include "dmn_formats.h"
 #include "dmn_hook.h"
 #include "dmn_kmtx.h"
@@ -151,9 +153,13 @@ int register_owned_fd(void* id, int fd) {
     }
     std::lock_guard<std::mutex> lk(g_reg_mtx);
     auto it = g_owned_fds.find(id);
-    if (it != g_owned_fds.end())
-        close(it->second); /* re-registration of the identity: drop the old dup */
+    if (it != g_owned_fds.end()) {
+        if (close(it->second) != 0)
+            DMN_FENCE_COUNT(errors);
+        DMN_FENCE_COUNT(owned_fds_released);
+    }
     g_owned_fds[id] = owned;
+    DMN_FENCE_COUNT(owned_fds_created);
     return owned;
 }
 
@@ -167,8 +173,11 @@ void close_owned_fd(void* id) {
             g_owned_fds.erase(it);
         }
     }
-    if (fd >= 0)
-        close(fd);
+    if (fd >= 0) {
+        if (close(fd) != 0)
+            DMN_FENCE_COUNT(errors);
+        DMN_FENCE_COUNT(owned_fds_released);
+    }
 }
 
 /* Heap-allocated PODs handed back as HANDLEs. One allocation per resource
@@ -236,6 +245,7 @@ HRESULT vend_pod_owned(Pod pod, HANDLE* out) {
     {
         std::lock_guard<std::mutex> lk(g_nt_mtx);
         g_nt_handles.insert(p);
+        DMN_FENCE_COUNT(handles_created);
     }
     *out = (HANDLE)p;
     return S_OK;
@@ -997,9 +1007,12 @@ void probe_view_qi_ref_target(IUnknown* primary, IUnknown* view) {
  * IDXGIResource view, since QueryInterface sits at slot 0 of each. */
 void patch_shared_resource_exports(IUnknown* res) {
     DMN_PATCH_QI(res, res_QueryInterface);
+    /* Probe the framework directly. Going through the patched QI here would
+     * patch our own fallback view and miss the native IDXGIResource vtable. */
+    auto query = DMN_ORIG(res_QueryInterface, res);
     IDXGIResource1* r1 = nullptr;
-    if (SUCCEEDED(res->QueryInterface(__uuidof(IDXGIResource1),
-                                      reinterpret_cast<void**>(&r1))) && r1) {
+    if (query && SUCCEEDED(query(res, __uuidof(IDXGIResource1),
+                                 reinterpret_cast<void**>(&r1))) && r1) {
         DMN_PATCH_QI(r1, res_QueryInterface);
         DMN_PATCH(r1, IDXGIResource, GetSharedHandle, GetSharedHandle);
         DMN_PATCH(r1, IDXGIResource1, CreateSharedHandle, res_CreateSharedHandle);
@@ -1474,10 +1487,14 @@ bool open_shared_d3d11(ID3D11Device* dev, HANDLE handle, REFIID iid, void** out,
 
 /* Whether D3DMetal itself supports textures of `format`: its own
  * CheckFormatSupport answers 0 for a format it cannot make. */
-static bool d3dmetal_has_format(ID3D11Device* dev, DXGI_FORMAT format) {
+static UINT d3dmetal_format_support(ID3D11Device* dev, DXGI_FORMAT format) {
     auto orig = DMN_ORIG(d3d11_CheckFormatSupport, dev);
     UINT support = 0;
-    return orig && SUCCEEDED(orig(dev, format, &support)) && support;
+    return orig && SUCCEEDED(orig(dev, format, &support)) ? support : 0;
+}
+
+static bool d3dmetal_has_format(ID3D11Device* dev, DXGI_FORMAT format) {
+    return d3dmetal_format_support(dev, format) != 0;
 }
 
 /* A texture in a format Metal has no pixel format for (the planar and packed
@@ -1848,10 +1865,11 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CreateBuffer(
 }
 
 /* == D3D11 format-capability thunks ======================================== */
-/* D3DMetal answers CheckFormatSupport with 0xffffffff for anything it knows
- * and 0 otherwise — those are the only two values it returns, always with
- * S_OK. We replace the answer outright rather than filtering one; there is
- * nothing in its reply worth preserving. dmn_formats.mm has the tables.
+/* Older D3DMetal versions answer 0xffffffff for every known format.
+ * Beta 4 returns individual bits, but omits even the working B5 packed
+ * UAVs. Only honour its typed-UAV exclusion for B4G4R4A4, where both
+ * loads and stores actually rotate the channels (packed-uav-test).
+ * dmn_formats.mm has the tables.
  * A format Metal cannot represent (NV12, P8, R1_UNORM, ...), or that D3DMetal
  * cannot make, is E_FAIL, MSDN's answer for a format the device does not
  * support. */
@@ -1860,10 +1878,19 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CheckFormatSupport(
     if (!out)
         return E_INVALIDARG;
     uint32_t support = 0;
-    if (!dmn_format_support((uint32_t)format, &support) ||
-        (format != DXGI_FORMAT_UNKNOWN && !d3dmetal_has_format(This, format))) {
+    if (!dmn_format_support((uint32_t)format, &support)) {
         *out = 0;
         return E_FAIL;
+    }
+    if (format != DXGI_FORMAT_UNKNOWN) {
+        const UINT native = d3dmetal_format_support(This, format);
+        if (!native) {
+            *out = 0;
+            return E_FAIL;
+        }
+        if (format == DXGI_FORMAT_B4G4R4A4_UNORM &&
+            !(native & D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW))
+            support &= ~D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW;
     }
     *out = support;
     return S_OK;
@@ -1926,6 +1953,11 @@ HRESULT STDMETHODCALLTYPE hook_d3d11_CheckFeatureSupport(
             info->OutFormatSupport2 = 0;
             return E_FAIL;
         }
+        if (info->InFormat == DXGI_FORMAT_B4G4R4A4_UNORM &&
+            !(d3dmetal_format_support(This, info->InFormat) &
+              D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW))
+            support2 &= ~(D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD |
+                          D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE);
         info->OutFormatSupport2 = support2;
         return S_OK;
     }
@@ -2065,11 +2097,17 @@ HRESULT STDMETHODCALLTYPE hook_ctx_Wait(
 
 /* == DXGI resource exports + keyed-mutex QI ================================ */
 HRESULT STDMETHODCALLTYPE hook_GetSharedHandle(IDXGIResource* This, HANDLE* out) {
+    if (!out)
+        return E_INVALIDARG;
     if (SUCCEEDED(return_texture_pod(This, out, /*nt=*/false)) ||
         SUCCEEDED(return_buffer_pod(This, out, /*nt=*/false)))
         return S_OK;
+    /* Beta 4 can report success with a null handle for a plain resource.
+     * DXGI requires GetSharedHandle to fail for an unshared resource. */
+    *out = nullptr;
     auto orig = DMN_ORIG(GetSharedHandle, This);
-    return orig ? orig(This, out) : E_FAIL;
+    HRESULT hr = orig ? orig(This, out) : E_FAIL;
+    return SUCCEEDED(hr) && !*out ? DXGI_ERROR_INVALID_CALL : hr;
 }
 
 HRESULT STDMETHODCALLTYPE hook_res_CreateSharedHandle(
@@ -2082,8 +2120,142 @@ HRESULT STDMETHODCALLTYPE hook_res_CreateSharedHandle(
     return orig ? orig(This, attr, access, name, out) : E_FAIL;
 }
 
+/* GPTK 4.0 beta 4 exposes IDXGIResource on D3D11 textures but refuses
+ * IDXGIResource1. Provide the missing export interface only for textures
+ * whose shared backing we actually own. Each view holds its two references
+ * until the caller drops it. The registry never retains the view. */
+class SharedTextureResource1 final : public IDXGIResource1 {
+    std::atomic<ULONG> refs{1};
+    ID3D11DeviceChild* owner;
+    IDXGIResource* base;
+
+public:
+    SharedTextureResource1(ID3D11DeviceChild* resource, IDXGIResource* view)
+        : owner(resource), base(view) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (!out)
+            return E_POINTER;
+        if (dmn_iid_eq(iid, __uuidof(IDXGIResource1)) ||
+            dmn_iid_eq(iid, __uuidof(IDXGIResource)) ||
+            dmn_iid_eq(iid, __uuidof(IDXGIDeviceSubObject)) ||
+            dmn_iid_eq(iid, __uuidof(IDXGIObject))) {
+            *out = static_cast<IDXGIResource1*>(this);
+            AddRef();
+            return S_OK;
+        }
+        /* Preserve the texture's controlling IUnknown, D3D interfaces and
+         * keyed mutex, even on frameworks with noncanonical DXGI views. */
+        *out = nullptr;
+        return owner->QueryInterface(iid, out);
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return refs.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG left = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (!left) {
+            base->Release();
+            owner->Release();
+            delete this;
+        }
+        return left;
+    }
+
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID key, UINT n, const void* data) override {
+        return base->SetPrivateData(key, n, data);
+    }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID key, const IUnknown* obj) override {
+        return base->SetPrivateDataInterface(key, obj);
+    }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID key, UINT* n, void* data) override {
+        return base->GetPrivateData(key, n, data);
+    }
+    HRESULT STDMETHODCALLTYPE GetParent(REFIID iid, void** out) override {
+        return base->GetParent(iid, out);
+    }
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID iid, void** out) override {
+        return base->GetDevice(iid, out);
+    }
+    HRESULT STDMETHODCALLTYPE GetSharedHandle(HANDLE* out) override {
+        return base->GetSharedHandle(out);
+    }
+    HRESULT STDMETHODCALLTYPE GetUsage(DXGI_USAGE* usage) override {
+        return base->GetUsage(usage);
+    }
+    HRESULT STDMETHODCALLTYPE SetEvictionPriority(UINT priority) override {
+        return base->SetEvictionPriority(priority);
+    }
+    HRESULT STDMETHODCALLTYPE GetEvictionPriority(UINT* priority) override {
+        return base->GetEvictionPriority(priority);
+    }
+    HRESULT STDMETHODCALLTYPE CreateSubresourceSurface(UINT index, IDXGISurface2** out) override {
+        if (!out)
+            return E_POINTER;
+        *out = nullptr;
+        return index ? E_INVALIDARG : E_NOTIMPL;
+    }
+    HRESULT STDMETHODCALLTYPE CreateSharedHandle(const SECURITY_ATTRIBUTES* attr,
+            DWORD access, const WCHAR* name, HANDLE* out) override {
+        if (!out)
+            return E_INVALIDARG;
+        *out = nullptr;
+        /* The POD carries an anonymous read/write fd. A duplicate cannot
+         * enforce a restricted access mask or security descriptor. */
+        if (attr || name)
+            return E_NOTIMPL;
+        if (access != (DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE))
+            return DXGI_ERROR_UNSUPPORTED;
+        return return_texture_pod(owner, out, /*nt=*/true);
+    }
+};
+
+HRESULT query_shared_texture_resource1(IUnknown* source, void** out) {
+    *out = nullptr;
+    ID3D11DeviceChild* owner = nullptr;
+    HRESULT hr = source->QueryInterface(__uuidof(ID3D11DeviceChild),
+                                        reinterpret_cast<void**>(&owner));
+    if (FAILED(hr) || !owner)
+        return E_NOINTERFACE; /* preserve the original answer outside D3D11 */
+
+    /* A native DXGI view can charge its own reference count for this QI.
+     * Normalize to one owned resource reference before leaving the caller. */
+    const DmnQiRefTarget target = dmn_com_qi_ref_target(source);
+    if (target != DMN_QI_REF_RESULT)
+        owner->AddRef();
+    if (target == DMN_QI_REF_SOURCE)
+        source->Release();
+
+    /* ID3D11DeviceChild is the registry key for D3D11. Vtables are shared
+     * with plain resources, so the QI hook alone proves nothing about this
+     * instance. Never call COM under the registry lock. */
+    bool registered;
+    {
+        std::lock_guard<std::mutex> lk(g_reg_mtx);
+        registered = g_tex_reg.count(owner) != 0;
+    }
+    IDXGIResource* base = nullptr;
+    hr = registered ? owner->QueryInterface(__uuidof(IDXGIResource),
+                                             reinterpret_cast<void**>(&base))
+                    : E_NOINTERFACE;
+    if (FAILED(hr) || !base) {
+        owner->Release();
+        return FAILED(hr) ? hr : E_NOINTERFACE;
+    }
+    auto* view = new (std::nothrow) SharedTextureResource1(owner, base);
+    if (!view) {
+        base->Release();
+        owner->Release();
+        return E_OUTOFMEMORY;
+    }
+    *out = static_cast<IDXGIResource1*>(view);
+    return S_OK;
+}
+
 HRESULT STDMETHODCALLTYPE hook_res_QueryInterface(
         IUnknown* This, REFIID riid, void** ppv) {
+    if (!ppv && dmn_iid_eq(riid, __uuidof(IDXGIResource1)))
+        return E_POINTER;
     /* Vend the keyed mutex for textures created/imported with the flag. The
      * identity lookup below QIs IUnknown, which re-enters this thunk with a
      * different IID and falls straight through to orig. */
@@ -2094,7 +2266,12 @@ HRESULT STDMETHODCALLTYPE hook_res_QueryInterface(
         }
     }
     auto orig = DMN_ORIG(res_QueryInterface, This);
-    return orig ? orig(This, riid, ppv) : E_NOINTERFACE;
+    if (!orig)
+        return E_NOINTERFACE;
+    HRESULT hr = orig(This, riid, ppv);
+    if (hr == E_NOINTERFACE && ppv && dmn_iid_eq(riid, __uuidof(IDXGIResource1)))
+        return query_shared_texture_resource1(This, ppv);
+    return hr;
 }
 
 /* == D3D11 producer-fence object thunks ==================================== */
@@ -2679,10 +2856,9 @@ HRESULT STDMETHODCALLTYPE hook_queue_Signal(
     auto orig = DMN_ORIG(queue_Signal, This);
     HRESULT hr = orig ? orig(This, fence, value) : E_FAIL;
     if (SUCCEEDED(hr)) {
-        dmn_fd3d_keepalive_d3d12(fence, value);
         /* Producer: GPU-write the slot via the helper queue. Import signal-back:
          * store into the slot once the local fence completes the value. */
-        dmn_fd3d_on_queue_signal(fence, value);
+        hr = dmn_fd3d_on_queue_signal(fence, value);
     }
     return hr;
 }
@@ -3029,6 +3205,20 @@ HRESULT STDMETHODCALLTYPE hook_d3d12_CheckFeatureSupport(
         return hr;
     }
     HRESULT hr = orig ? orig(This, feature, data, size) : E_FAIL;
+    /* Each optional bit promises more than just the working unsigned max.
+     * Do not change the required raw/structured root path, Int64ShaderOps,
+     * or the shader model. Forced dispatches still reach the framework. */
+    if (SUCCEEDED(hr) && data && feature == kDmnOptions9 && size == sizeof(DmnOptions9)) {
+        auto* o = static_cast<DmnOptions9*>(data);
+        const auto limits = dmn_atomic64_limits();
+        if (limits.resourceAdd)
+            o->AtomicInt64OnTypedResourceSupported = FALSE;
+        if (limits.groupSharedAdd)
+            o->AtomicInt64OnGroupSharedSupported = FALSE;
+    }
+    if (SUCCEEDED(hr) && data && feature == kDmnOptions11 && size == sizeof(DmnOptions11) &&
+        dmn_atomic64_limits().resourceAdd)
+        static_cast<DmnOptions11*>(data)->AtomicInt64OnDescriptorHeapResourceSupported = FALSE;
     /* Same correction as the D3D11 CheckMultisampleQualityLevels hook. */
     if (SUCCEEDED(hr) && feature == D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS &&
         data && size == sizeof(D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS)) {
@@ -3540,8 +3730,9 @@ extern "C" dmn_result dmn_shared_handle_close(void* handle) {
     }
     int32_t fd;
     std::memcpy(&fd, static_cast<char*>(handle) + kPodFdOffset, sizeof(fd));
-    if (fd >= 0)
-        close(fd);
+    if (fd >= 0 && close(fd) != 0)
+        DMN_FENCE_COUNT(errors);
+    DMN_FENCE_COUNT(handles_released);
     std::free(handle);
     return DMN_SUCCESS;
 }
@@ -3635,6 +3826,12 @@ extern "C" int32_t dmn_open_existing_heap_from_fd(void* device, int fd,
 }
 
 /* == Provided to dmn_fence_d3d.cpp ======================================== */
+HRESULT dmn_hooks_queue_signal_orig(ID3D12CommandQueue* queue,
+                                    ID3D12Fence* fence, UINT64 value) {
+    auto orig = DMN_ORIG(queue_Signal, queue);
+    return orig ? orig(queue, fence, value) : queue->Signal(fence, value);
+}
+
 HRESULT dmn_hooks_f12_signal_orig(ID3D12Fence* fence, UINT64 value) {
     auto orig = DMN_ORIG(f12_Signal, fence);
     return orig ? orig(fence, value) : fence->Signal(value);

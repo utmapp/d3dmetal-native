@@ -7,8 +7,8 @@
  * GFXT_Initialize. Also defines the exported D3D11/D3D12/DXGI/D3DCompile
  * forwarders so consumers link only against libd3dmetal-native.
  *
- * The forwarders use pointer/integer signatures (ABI-identical to the
- * real prototypes on x86_64 SysV) so this TU needs no Windows headers.
+ * The forwarders use pointer/integer signatures with DMN_MS_ABI so this
+ * translation unit needs no Windows headers.
  */
 
 #include <dlfcn.h>
@@ -34,7 +34,7 @@ bool g_initialized = false;
 dmn_result g_init_result = DMN_ERROR_NOT_INITIALIZED;
 std::string g_framework_binary;
 std::string g_resources_dir;
-DmnGFXT* g_gfxt = nullptr;
+GFXTOSInterface* g_gfxt = nullptr;
 
 bool file_exists(const std::string& p) {
     struct stat st;
@@ -119,6 +119,8 @@ void load_sym(void* handle, T& slot, const char* name, bool* missing_any) {
         DMN_WARN("D3DMetal does not export %s", name);
         if (missing_any)
             *missing_any = true;
+    } else {
+        DMN_TRACE("resolved %s", name);
     }
 }
 
@@ -147,11 +149,9 @@ dmn_result init_locked(const dmn_options* options) {
     if (!handle) {
         const char* err = dlerror();
         DMN_ERROR("dlopen failed: %s", err ? err : "(no error string)");
-        if (err && (strstr(err, "not valid") || strstr(err, "killed")))
-            DMN_ERROR("hint: the framework may be quarantined; try "
-                      "'xattr -dr com.apple.quarantine <D3DMetal.framework>'");
         return DMN_ERROR_FRAMEWORK_NOT_FOUND;
     }
+    DMN_DEBUG("loaded D3DMetal: %s", binary.c_str());
 
     g_dmn_api.GFXT_Initialize = reinterpret_cast<void (*)(GFXTOSInterface*)>(
         dlsym(handle, "GFXT_Initialize"));
@@ -159,6 +159,7 @@ dmn_result init_locked(const dmn_options* options) {
         DMN_ERROR("dlsym(GFXT_Initialize) failed: %s", dlerror());
         return DMN_ERROR_SYMBOL_NOT_FOUND;
     }
+    DMN_DEBUG("resolved GFXT_Initialize");
 
     load_sym(handle, g_dmn_api.D3D11CreateDevice, "D3D11CreateDevice", nullptr);
     load_sym(handle, g_dmn_api.D3D11CreateDeviceAndSwapChain,
@@ -200,12 +201,16 @@ dmn_result init_locked(const dmn_options* options) {
      * missing symbol needs no warning. */
     g_dmn_api.UseInternalHeaps = reinterpret_cast<unsigned char*>(
         dlsym(handle, "_ZN10D3DMDevice16UseInternalHeapsE"));
+    DMN_TRACE("device flags: EnableWriteBufferImmediate=%s, UseInternalHeaps=%s",
+              g_dmn_api.EnableWriteBufferImmediate ? "present" : "absent",
+              g_dmn_api.UseInternalHeaps ? "present" : "absent");
 
     g_framework_binary = binary;
     {
         char buf[PATH_MAX];
         strlcpy(buf, binary.c_str(), sizeof(buf));
         g_resources_dir = std::string(dirname(buf)) + "/Resources";
+        DMN_DEBUG("framework resources: %s", g_resources_dir.c_str());
         if (!dir_exists(g_resources_dir))
             DMN_WARN("framework Resources directory missing: %s",
                      g_resources_dir.c_str());
@@ -224,15 +229,18 @@ dmn_result init_locked(const dmn_options* options) {
                 DMN_WARN("preload of %s failed: %s", p.c_str(), dlerror());
             else
                 DMN_DEBUG("preloaded %s", leaf);
+        } else {
+            DMN_DEBUG("skipping preload, file missing: %s", p.c_str());
         }
     }
 
     g_gfxt = new DmnGFXT();
-    DMN_INFO("calling GFXT_Initialize");
+    DMN_INFO("calling GFXT_Initialize (host version=%u)", g_gfxt->Version().version);
     g_dmn_api.GFXT_Initialize(g_gfxt);
     DMN_INFO("GFXT_Initialize returned");
 
     dmn_swapchain_prepare_dummy_view();
+    DMN_DEBUG("D3DMetal initialization complete");
     return DMN_SUCCESS;
 }
 
@@ -260,6 +268,17 @@ extern "C" bool dmn_is_initialized(void) {
     std::lock_guard<std::mutex> lock(g_init_mutex);
     return g_initialized && g_init_result == DMN_SUCCESS;
 }
+
+#ifdef DMN_BUILD_TESTS
+/* The smoke test reads the framework's Instance symbol independently.
+ * Only query our own host, never dereference an untrusted candidate. */
+extern "C" uint32_t dmn_test_gfxt_host_version(const void* instance) {
+    std::lock_guard<std::mutex> lock(g_init_mutex);
+    if (!g_gfxt || instance != g_gfxt)
+        return 0;
+    return g_gfxt->Version().version;
+}
+#endif
 
 extern "C" const char* dmn_framework_path(void) {
     return g_framework_binary.empty() ? nullptr : g_framework_binary.c_str();

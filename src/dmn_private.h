@@ -96,6 +96,13 @@ const std::string& dmn_framework_binary_path();
 /* Directory containing the framework's bundled dylibs (Versions/A/Resources). */
 const std::string& dmn_framework_resources_dir();
 
+/* Optional SM 6.6 features with verified failures on the loaded backend. */
+struct DmnAtomic64Limits {
+    bool resourceAdd;
+    bool groupSharedAdd;
+};
+DmnAtomic64Limits dmn_atomic64_limits();
+
 /* Lazy default init used by the exported D3D forwarders. */
 dmn_result dmn_ensure_init();
 

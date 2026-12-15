@@ -45,7 +45,9 @@ dmn_smoke = executable('dmn-smoke', 'dmn_smoke.c',
   include_directories: include_directories('../include'),
   link_with: dmn_lib,
   dependencies: [directx_native_hdr])
-test('smoke', dmn_smoke, env: ['DMN_LOG=info'], timeout: 120)
+test('smoke', dmn_smoke, env: ['DMN_LOG=trace'], timeout: 120)
+test('smoke-retry', dmn_smoke, args: ['--retry'], env: ['DMN_LOG=trace'],
+     timeout: 120)
 
 # D3DMetal keys its per-app profile on the executable path the library
 # reports; an embedder hosting another program's workload overrides it.
@@ -59,10 +61,12 @@ test('exe-identity-default', exe_identity, env: ['DMN_LOG=info'], timeout: 60)
 
 dmn_device_test = executable('dmn-device-test',
   ['dmn_device_test.cpp', 'cocoa_window.mm'],
-  include_directories: test_native_inc,
+  include_directories: [test_native_inc, include_directories('../src')],
   link_with: dmn_lib,
   dependencies: [cocoa_deps, directx_native_hdr])
-test('device', dmn_device_test, env: ['DMN_LOG=info'], timeout: 300)
+test('device', dmn_device_test, env: ['DMN_LOG=trace'], timeout: 300)
+test('device-combined', dmn_device_test, args: ['--combined'],
+     env: ['DMN_LOG=trace'], timeout: 300)
 
 format_caps_test = executable('format-caps-test',
   'format_caps_test.cpp',
@@ -167,6 +171,28 @@ d3d12_defbuf_test = executable('d3d12-defbuf-test',
   include_directories: [test_native_inc, include_directories('../src')],
   link_with: dmn_lib,
   dependencies: [directx_native_hdr])
+
+# A wrapped device patches class-wide vtables. Use fresh processes so the
+# direct measurement always sees the original framework implementations.
+d3d12_aggregate = executable('d3d12-aggregate-test',
+  'd3d12_aggregate_test.cpp',
+  include_directories: [test_native_inc, include_directories('../src')],
+  link_with: dmn_lib,
+  dependencies: [directx_native_hdr])
+foreach mode : ['direct', 'wrapped']
+  test('d3d12-aggregate-' + mode, d3d12_aggregate, args: ['--' + mode],
+       env: ['DMN_LOG=trace'], timeout: 300)
+endforeach
+
+# The framework infers this heap's extent from a base address. The fd-based
+# heap-import test below supplies its own size to a different implementation.
+d3d12_heap_address = executable('d3d12-heap-address-test',
+  'd3d12_heap_address_test.cpp',
+  include_directories: [test_native_inc, include_directories('../src')],
+  link_with: dmn_lib,
+  dependencies: [directx_native_hdr])
+test('d3d12-heap-address', d3d12_heap_address, env: ['DMN_LOG=trace'],
+     timeout: 300)
 
 d3d12_triangle = executable('d3d12-triangle',
   ['d3d12_triangle.cpp', 'cocoa_window.mm'],
@@ -441,7 +467,7 @@ test('packed-sample', packed_sample_test, env: ['DMN_LOG=info'], timeout: 120)
 # Packed 16-bit formats take typed UAV loads and stores in DXGI packing.
 packed_uav_test = executable('packed-uav-test',
   'packed_uav_test.cpp',
-  include_directories: test_native_inc,
+  include_directories: [test_native_inc, include_directories('../src')],
   link_with: dmn_lib,
   dependencies: [directx_native_hdr])
 test('packed-uav', packed_uav_test, env: ['DMN_LOG=info'], timeout: 120)
@@ -472,15 +498,11 @@ test('heap-import', heap_import, env: ['DMN_LOG=info'], timeout: 300)
 # where placed resources fail to alias — neither of which any other test can
 # see, since they all check the bytes and never how many allocations hold them.
 #
-# Slow by construction: each case is measured twice in-process for the reserved
-# figure, and once more in a FRESH CHILD process for the resident figure,
-# because freed pages are not reclaimed until something needs them and only
-# process exit returns them unconditionally. Hence the long timeout.
+# A quiet preflight precedes two reservation passes, a negative control at
+# both sizes, and fresh child processes for the 16 GPU residency measurements.
 #
-# FAILS on resident memory (DMN_FP_MAX_RESIDENT, default 1.6x) and on a
-# non-aliasing import; over-reservation that stays virtual is reported, not
-# fatal. DMN_FP_REPORT=1 downgrades to report-only, DMN_FP_STRICT=1 also fails
-# on warnings.
+# Missing sharing, duplicate backing and failed measurements are fatal.
+# Pressure, reduced coverage and DMN_FP_REPORT=1 cannot produce a pass.
 shared_footprint = executable('shared-footprint-test',
   ['shared_footprint_test.cpp', 'metal_alloc_size.mm'],
   include_directories: [test_native_inc, include_directories('../src')],

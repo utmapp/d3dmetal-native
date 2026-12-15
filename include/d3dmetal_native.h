@@ -26,8 +26,11 @@
  * This header is pure C with no Windows or Cocoa type dependencies and is
  * safe to include from C, C++, Objective-C, and Objective-C++.
  *
- * IMPORTANT: D3DMetal.framework is x86_64-only. The entire process must be
- * x86_64 (build with -arch x86_64; runs under Rosetta 2 on Apple Silicon).
+ * The app, wrapper and D3DMetal.framework must have matching architecture
+ * slices. Use x86_64 (Rosetta on Apple silicon) for Intel-only frameworks.
+ * Native ARM64 is experimental. D3D11 and D3D12 rendering, presentation,
+ * pixel readback and cross-process sharing passed on both architectures
+ * with GPTK 4.0 beta 4 on macOS 27.3. See README.md for known limitations.
  */
 
 #ifndef D3DMETAL_NATIVE_H
@@ -270,6 +273,12 @@ dmn_result dmn_registry_set_string(dmn_registry_root root, const char* subkey,
  *     ID3D11DeviceContext4 Wait and Signal (bridged internally), and a texture
  *     created with D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX vends a working
  *     cross-process IDXGIKeyedMutex via QueryInterface.
+ *
+ * On registered shared D3D11 textures, if the framework returns
+ * E_NOINTERFACE for IDXGIResource1, the wrapper supplies an export view.
+ * Its CreateSharedHandle requires null security attributes, a null name
+ * and DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE. The view
+ * keeps the texture alive. CreateSubresourceSurface is unsupported.
  *
  * The POD is copy-by-value; the ONLY live resource it references is the fd,
  * which the caller transports out-of-band (SCM_RIGHTS over a unix socket) and

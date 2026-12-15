@@ -1,7 +1,7 @@
 project('d3dmetal-native', ['c', 'cpp', 'objcpp'],
   version: '0.1.0',
   license: 'MIT',
-  meson_version: '>= 0.60',
+  meson_version: '>= 1.1',
   default_options: [
     'cpp_std=c++17',
     'warning_level=2',
@@ -11,9 +11,10 @@ project('d3dmetal-native', ['c', 'cpp', 'objcpp'],
 if host_machine.system() != 'darwin'
   error('d3dmetal-native targets macOS only')
 endif
-if host_machine.cpu_family() != 'x86_64'
-  error('D3DMetal.framework is x86_64-only; configure with ' +
-        '--cross-file build-macos-x86_64.txt')
+if host_machine.cpu_family() == 'aarch64'
+  message('Experimental ARM64 build. Requires an ARM64 slice of D3DMetal.framework.')
+elif host_machine.cpu_family() != 'x86_64'
+  error('d3dmetal-native supports only aarch64 and x86_64 on macOS')
 endif
 
 add_project_arguments('-std=gnu++17', '-fno-objc-arc', language: 'objcpp')
@@ -85,6 +86,7 @@ exports_list = meson.current_source_dir() / 'src/exports.symbols'
 dmn_lib = library('d3dmetal-native', dmn_sources,
   include_directories: [dmn_public_inc, dmn_private_inc, dmn_native_inc],
   dependencies: [apple_deps, directx_native_dep],
+  cpp_args: get_option('tests').allowed() ? ['-DDMN_BUILD_TESTS'] : [],
   link_args: ['-Wl,-exported_symbols_list,' + exports_list],
   link_depends: files('src/exports.symbols'),
   install: true)

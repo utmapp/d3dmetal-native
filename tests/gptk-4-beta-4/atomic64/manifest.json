@@ -1,0 +1,282 @@
+{
+  "framework": {
+    "BuildVersion": "2",
+    "CFBundleShortVersionString": "4.0b4",
+    "CFBundleVersion": "4.0b4",
+    "ProjectName": "D3DRendererMetal",
+    "SourceVersion": "44005000000000"
+  },
+  "compiler": "/Volumes/Evaluation environment for Windows games 4.0 beta 4/redist/lib/external/D3DMetal.framework/Versions/A/Resources/libdxcompiler.dylib",
+  "compiler_sha256": "99f4cd1d042fe7e6d483f34cfb4e0b0cf449d84d268eda893e87e8481e0fc891",
+  "compiler_id": "dxc(private) 1.9.0.0 (private, 00000000)",
+  "architecture": "arm64",
+  "abi": "Darwin IDxcCompiler3",
+  "validation": "IDxcValidator::Validate(flags=0)",
+  "source_sha256": "c1937b7908e2f69de52f334a3c7b998325030575ba172054c78cd42fc76ffee6",
+  "arguments": [
+    "-T",
+    "cs_6_6",
+    "-E",
+    "CSMain",
+    "-O3",
+    "-WX",
+    "-D",
+    "CASE=<decimal ID>"
+  ],
+  "probe": {
+    "bytes": 2844,
+    "sha256": "19edfa3d0f89823179839c397243f4726dfb71d5ec922ce08b17409068adb6a0",
+    "parts": [
+      "SFI0",
+      "ISG1",
+      "OSG1",
+      "PSV0",
+      "STAT",
+      "HASH",
+      "DXIL"
+    ],
+    "dxil_sha256": "70fe5a9a5a1833699a36583cdca37f2625291e372559bc0b5575bc64db9c5440"
+  },
+  "files": {
+    "A03.ll": {
+      "bytes": 5165,
+      "sha256": "82132c25e43cc2d77c69637ac167ab51d7d2ed5bed4c0a0400353620b216ebf6"
+    },
+    "A03.cso": {
+      "bytes": 3188,
+      "sha256": "bfd3dd854e724c6884965e4abea143e19ca0aa419d8fe7eb29ce2693803f8b73",
+      "parts": [
+        "SFI0",
+        "ISG1",
+        "OSG1",
+        "PSV0",
+        "STAT",
+        "HASH",
+        "DXIL"
+      ],
+      "dxil_sha256": "029adbbef6562155fa9b6b0d37c5347f548c9e674d7fa2c9ba1e2e4352a82166"
+    },
+    "A03-min.cso": {
+      "bytes": 1760,
+      "sha256": "9658203879f56ae796c83d80230f16c23c14b94a64592ad3997a5b61c98dc3c6",
+      "parts": [
+        "SFI0",
+        "ISG1",
+        "OSG1",
+        "PSV0",
+        "DXIL"
+      ],
+      "dxil_sha256": "029adbbef6562155fa9b6b0d37c5347f548c9e674d7fa2c9ba1e2e4352a82166"
+    },
+    "A04.ll": {
+      "bytes": 5859,
+      "sha256": "edb4428e47b228ec893dd0b5fe4ee9ebf286a6e96a783b23b5ffb79898feecb2"
+    },
+    "A04.cso": {
+      "bytes": 3448,
+      "sha256": "466a649419c25e3b21c8dfb1d95cc1d0d48b4497a6b0a4c01540facc4721a4e7",
+      "parts": [
+        "SFI0",
+        "ISG1",
+        "OSG1",
+        "PSV0",
+        "STAT",
+        "HASH",
+        "DXIL"
+      ],
+      "dxil_sha256": "53e7de97218f2060a0acd5255f1d0ed8c999990cd8a954e2ff5a4c3967324e10"
+    },
+    "A04-min.cso": {
+      "bytes": 1896,
+      "sha256": "9908e7022540bfe0d19167d6be1731aa331a48966d9562e271f81992aa6c204c",
+      "parts": [
+        "SFI0",
+        "ISG1",
+        "OSG1",
+        "PSV0",
+        "DXIL"
+      ],
+      "dxil_sha256": "53e7de97218f2060a0acd5255f1d0ed8c999990cd8a954e2ff5a4c3967324e10"
+    },
+    "A05.ll": {
+      "bytes": 5035,
+      "sha256": "054a51de3a15fe2cdb6cda4ee91c9872786e1c0b44a916c04e4d90f61c31148b"
+    },
+    "A05.cso": {
+      "bytes": 3240,
+      "sha256": "3fb2089aeafdbcf7584ff53a1ad0b3d729dfe581a5c1c9fb8a23f89dffffe88d",
+      "parts": [
+        "SFI0",
+        "ISG1",
+        "OSG1",
+        "PSV0",
+        "STAT",
+        "HASH",
+        "DXIL"
+      ],
+      "dxil_sha256": "5a8538db39146b91e8d29d7a964e31e182af32bc3f3e4b16629a2ba8e11f0ca6"
+    },
+    "A05-min.cso": {
+      "bytes": 1776,
+      "sha256": "7527593d150b7afd9855e70b4fb53fae1fee283239820a14bfa9a66c2985747a",
+      "parts": [
+        "SFI0",
+        "ISG1",
+        "OSG1",
+        "PSV0",
+        "DXIL"
+      ],
+      "dxil_sha256": "5a8538db39146b91e8d29d7a964e31e182af32bc3f3e4b16629a2ba8e11f0ca6"
+    },
+    "A06.ll": {
+      "bytes": 5147,
+      "sha256": "5e310f4a0aaa99ebc640d1069da105ad7baf566df057e4fce3b1a8761ebfaa28"
+    },
+    "A06.cso": {
+      "bytes": 3272,
+      "sha256": "204e6312d17836ae2ab54acd7a3e1e446fae56c387eac59187dee12cdc77edee",
+      "parts": [
+        "SFI0",
+        "ISG1",
+        "OSG1",
+        "PSV0",
+        "STAT",
+        "HASH",
+        "DXIL"
+      ],
+      "dxil_sha256": "5f9fd9119e65d0b9a896317361502e22efd93c4223f4413b1c9dc8bf599b7ff3"
+    },
+    "A06-min.cso": {
+      "bytes": 1796,
+      "sha256": "84baa091ac9d77bee43176441543610cef1acc6879e87aeff4076074553cb0d8",
+      "parts": [
+        "SFI0",
+        "ISG1",
+        "OSG1",
+        "PSV0",
+        "DXIL"
+      ],
+      "dxil_sha256": "5f9fd9119e65d0b9a896317361502e22efd93c4223f4413b1c9dc8bf599b7ff3"
+    },
+    "A07.ll": {
+      "bytes": 5371,
+      "sha256": "ce145a31f5f3c54e8b7c02f6e3c7f343206f0bf59b21d2cf9d84d1897bdef2da"
+    },
+    "A07.cso": {
+      "bytes": 3524,
+      "sha256": "f7993a613dd04746a17499a9647597af40d53dab7493039d464458cba9c7bf07",
+      "parts": [
+        "SFI0",
+        "ISG1",
+        "OSG1",
+        "PSV0",
+        "STAT",
+        "HASH",
+        "DXIL"
+      ],
+      "dxil_sha256": "9d85854b77e3bc75811b89a06cf66d38e8527601aeeef3e08231a6c703e146cb"
+    },
+    "A07-min.cso": {
+      "bytes": 1900,
+      "sha256": "85728b47eccea0434c70f1bc071457ec9ba53f2acebbadc2e347530e53402589",
+      "parts": [
+        "SFI0",
+        "ISG1",
+        "OSG1",
+        "PSV0",
+        "DXIL"
+      ],
+      "dxil_sha256": "9d85854b77e3bc75811b89a06cf66d38e8527601aeeef3e08231a6c703e146cb"
+    },
+    "A08.ll": {
+      "bytes": 6305,
+      "sha256": "34a0936f54f44a38626be3932bd71a544bd941206b32383bcfbb78ba63aaafea"
+    },
+    "A08.cso": {
+      "bytes": 3584,
+      "sha256": "69b32acda1b60467ab29c6acee006401674d3037af5d83e4fab3c7ccf768c0f2",
+      "parts": [
+        "SFI0",
+        "ISG1",
+        "OSG1",
+        "PSV0",
+        "STAT",
+        "HASH",
+        "DXIL"
+      ],
+      "dxil_sha256": "a37847c1ca2b163db9536e55f0d2a86f7dcef4c7effb156ce95dd9614904d3fd"
+    },
+    "A08-min.cso": {
+      "bytes": 2020,
+      "sha256": "8d1b75ff739b97898060611c5bda4cb0d381286f7d58c48653e59f3c014b5198",
+      "parts": [
+        "SFI0",
+        "ISG1",
+        "OSG1",
+        "PSV0",
+        "DXIL"
+      ],
+      "dxil_sha256": "a37847c1ca2b163db9536e55f0d2a86f7dcef4c7effb156ce95dd9614904d3fd"
+    },
+    "A09.ll": {
+      "bytes": 5269,
+      "sha256": "b9938ad46e935fb1f319ca441ec1a48d35dc57d56a3b0d6f981f36d0766e7621"
+    },
+    "A09.cso": {
+      "bytes": 3428,
+      "sha256": "21ebf2104b2172c442f171059c3c0f0d4cfabebd6ac595d2682a20b6c92ce96e",
+      "parts": [
+        "SFI0",
+        "ISG1",
+        "OSG1",
+        "PSV0",
+        "STAT",
+        "HASH",
+        "DXIL"
+      ],
+      "dxil_sha256": "eb55291cf9d59a5e01a5013d047bafacd02edecd1978a1ec6d95a28d0884d6dd"
+    },
+    "A09-min.cso": {
+      "bytes": 1872,
+      "sha256": "077278b28e72f6614a270baa3abe970a51e9499cd576469a320e9ff3d059a40f",
+      "parts": [
+        "SFI0",
+        "ISG1",
+        "OSG1",
+        "PSV0",
+        "DXIL"
+      ],
+      "dxil_sha256": "eb55291cf9d59a5e01a5013d047bafacd02edecd1978a1ec6d95a28d0884d6dd"
+    },
+    "A10.ll": {
+      "bytes": 5336,
+      "sha256": "55b9994cd8f92ca40684f81ec9b78fe458b0a2edc6b92973996013d2ee59368c"
+    },
+    "A10.cso": {
+      "bytes": 3444,
+      "sha256": "f17188d4299fa68b18b877615e96759d64bb1e8e2801b2d4b9d5f6dc8661d838",
+      "parts": [
+        "SFI0",
+        "ISG1",
+        "OSG1",
+        "PSV0",
+        "STAT",
+        "HASH",
+        "DXIL"
+      ],
+      "dxil_sha256": "c29453c27c62f751c60d27d784a240da7a76600e8f6d4c7258db27f97c2c2d82"
+    },
+    "A10-min.cso": {
+      "bytes": 1880,
+      "sha256": "f86f029e287a1e0efaa7f357f02878c933c1826186803020152de3347ced9506",
+      "parts": [
+        "SFI0",
+        "ISG1",
+        "OSG1",
+        "PSV0",
+        "DXIL"
+      ],
+      "dxil_sha256": "c29453c27c62f751c60d27d784a240da7a76600e8f6d4c7258db27f97c2c2d82"
+    }
+  }
+}

@@ -170,3 +170,9 @@ size_t dmn_share_page_align(size_t n);
 int dmn_share_anon_file(size_t size);
 
 } /* extern "C" */
+
+/* Internal C++ only. The D3D12 fence companion is never opened as a shared
+ * resource. Capture its Metal allocation at create and retire its residency
+ * after the last helper submission, even when no more encoders are created. */
+void dmn_share_capture_fence_buffer(void** out);
+void dmn_share_retire_fence_buffer(void* buffer);

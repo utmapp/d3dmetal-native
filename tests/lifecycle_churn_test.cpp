@@ -197,7 +197,10 @@ int churn_d3d11(unsigned kinds = K_ALL_11) {
             fprintf(stderr, "CHURN: iter %d fence handle close FAILED\n", i);
             return -1;
         }
-        ctx4->Signal(fence.ptr(), 1);
+        if (FAILED(ctx4->Signal(fence.ptr(), 1))) {
+            fprintf(stderr, "CHURN: iter %d D3D11 Signal FAILED\n", i);
+            return -1;
+        }
       }
 
         /* Everything drops here (Com dtors): texture + buffer + fence must
@@ -271,11 +274,10 @@ int churn_d3d12(unsigned kinds = K_ALL_12) {
             fprintf(stderr, "CHURN: iter %d D3D12 CreateFence(SHARED) FAILED\n", i);
             return -1;
         }
-        queue->Signal(fence.ptr(), 1);
         /* Wait for the signal so teardown's drain has nothing pending. */
-        for (int spin = 0; spin < 5000 && fence->GetCompletedValue() < 1; spin++) {
-            struct timespec ns = {0, 1000 * 1000};
-            nanosleep(&ns, nullptr);
+        if (!t_gpu_signal_and_wait_d3d12(queue.ptr(), fence.ptr(), 1, 5000)) {
+            fprintf(stderr, "CHURN: iter %d D3D12 fence FAILED\n", i);
+            return -1;
         }
       }
     }
@@ -409,6 +411,36 @@ int run_control(const char* self, int64_t* fd_growth, int64_t* mem_growth) {
     return 0;
 }
 
+bool queues_alive_after_churn() {
+    Com<ID3D11Device> dev;
+    Com<ID3D11DeviceContext> ctx;
+    D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_1, flo;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
+                                 &fl, 1, D3D11_SDK_VERSION, &dev, &flo, &ctx)) ||
+        !dev || !ctx) {
+        fprintf(stderr, "CHURN: post-churn D3D11CreateDevice FAILED\n");
+        return false;
+    }
+    if (!t_gpu_queue_alive_d3d11(dev.ptr(), ctx.ptr(), 5000))
+        return false;
+
+    Com<ID3D12Device> d12;
+    if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0,
+                                 __uuidof(ID3D12Device), (void**)&d12)) || !d12) {
+        fprintf(stderr, "CHURN: post-churn D3D12CreateDevice FAILED\n");
+        return false;
+    }
+    D3D12_COMMAND_QUEUE_DESC qd = {};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    Com<ID3D12CommandQueue> q;
+    if (FAILED(d12->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue),
+                                       (void**)&q)) || !q) {
+        fprintf(stderr, "CHURN: post-churn CreateCommandQueue FAILED\n");
+        return false;
+    }
+    return t_gpu_queue_alive_d3d12(d12.ptr(), q.ptr(), 5000);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -474,28 +506,7 @@ int main(int argc, char** argv) {
      * traffic, is the GPU still executing anything? A command buffer left
      * referencing a freed shared backing kills the queue, and without this the
      * only symptom is the next test timing out. */
-    bool queue_ok = true;
-    {
-        Com<ID3D11Device> dev;
-        Com<ID3D11DeviceContext> ctx;
-        D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_1, flo;
-        if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE,
-                                        nullptr, 0, &fl, 1, D3D11_SDK_VERSION,
-                                        &dev, &flo, &ctx)))
-            queue_ok = t_gpu_queue_alive_d3d11(dev.ptr(), ctx.ptr(), 5000);
-        Com<ID3D12Device> d12;
-        if (queue_ok &&
-            SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0,
-                                        __uuidof(ID3D12Device), (void**)&d12))) {
-            D3D12_COMMAND_QUEUE_DESC qd = {};
-            qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-            Com<ID3D12CommandQueue> q;
-            if (SUCCEEDED(d12->CreateCommandQueue(&qd,
-                                                  __uuidof(ID3D12CommandQueue),
-                                                  (void**)&q)))
-                queue_ok = t_gpu_queue_alive_d3d12(d12.ptr(), q.ptr(), 5000);
-        }
-    }
+    const bool queue_ok = queues_alive_after_churn();
     if (queue_ok)
         printf("CHURN: GPU queues still executing after the churn: OK\n");
 
