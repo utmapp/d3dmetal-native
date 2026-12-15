@@ -40,8 +40,8 @@
 #define T_TAG "SCT"
 #include "common/skip.h"
 #include "common/com.h"
+#include "common/gpu.h"
 #include "common/ipc.h"
-#include "common/util.h"
 
 namespace {
 
@@ -58,12 +58,6 @@ struct WireHandles {
     dxn_shared_texture tex;
     dxn_shared_fence fence;
 };
-
-uint64_t now_ms() {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
-}
 
 /* == Producer: D3D12 compute fills a shared texture, signals a shared fence == */
 
@@ -108,7 +102,7 @@ int producer(int sock) {
     PCK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.ptr(),
                                   nullptr, __uuidof(ID3D12GraphicsCommandList),
                                   (void**)&cmd), "CreateCommandList");
-    cmd->Close();
+    PCK(cmd->Close(), "initial cmd Close");
 
     /* Shared, UAV-writable texture. */
     D3D12_HEAP_PROPERTIES hp = {};
@@ -262,13 +256,8 @@ int producer(int sock) {
         PCK(cmd->Close(), "cmd Close");
         ID3D12CommandList* lists[] = {cmd.ptr()};
         queue->ExecuteCommandLists(1, lists);
-        PCK(queue->Signal(fence.ptr(), ++v), "queue Signal");
-
-        uint64_t t0 = now_ms();
-        while (fence->GetCompletedValue() < v && now_ms() - t0 < 5000) {
-            struct timespec ns = {0, 500 * 1000};
-            nanosleep(&ns, nullptr);
-        }
+        if (!t_gpu_signal_and_wait_d3d12(queue.ptr(), fence.ptr(), ++v, 5000))
+            return 1;
         struct timespec s = {intervalMs / 1000, (long)(intervalMs % 1000) * 1000000};
         nanosleep(&s, nullptr);
     }
@@ -344,6 +333,10 @@ public:
          * this value. (The vended fence is our object; a context GPU Wait on it
          * is not valid — GetCompletedValue is the supported consumer path.) */
         uint64_t fv = m_fence->GetCompletedValue();
+        if (fv == UINT64_MAX) {
+            fprintf(stderr, "CONS: device removed while sampling the fence\n");
+            return false;
+        }
         verifyStep(fv);
         if (m_headless) { m_frames++; return true; }
 
@@ -408,10 +401,8 @@ private:
         m_seenIdx = idx;
         printf("VERIFY: fence=%llu sampled RGB=%02x%02x%02x (color %d), distinct=%d\n",
                (unsigned long long)fv, r, g, b, idx, m_distinct);
-        if (m_distinct >= 2) {
+        if (m_distinct >= 2)
             m_verified = true;
-            printf("VERIFY: PASS (shared texture cycles color, fence-gated)\n");
-        }
     }
 
     bool buildSwapchain() {
@@ -532,14 +523,16 @@ int consumer(int sock) {
             printf("CONS: %s, sampling the shared texture onto a triangle\n",
                    headless ? "headless verify" : "window up");
             while (headless || cocoa_app_poll()) {
-                if (!app.frame())
+                if (!app.frame()) {
+                    rc = 1;
                     break;
+                }
                 if (maxFrames && app.frames() >= maxFrames)
                     break;
                 struct timespec ns = {0, 16 * 1000 * 1000}; /* ~60 fps cap */
                 nanosleep(&ns, nullptr);
             }
-            if (!app.verified()) {
+            if (!rc && !app.verified()) {
                 fprintf(stderr, "VERIFY: FAIL (never observed a color cycle)\n");
                 rc = 1;
             }
@@ -590,7 +583,26 @@ int main(int argc, char** argv) {
     int rc = consumer(sv[0]);
     close(sv[0]);
 
+    /* The producer can fail after the first color cycle, including at teardown. */
     int status = 0;
-    waitpid(pid, &status, 0);
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited < 0) {
+        fprintf(stderr, "VERIFY: FAIL waiting for producer: %s\n", strerror(errno));
+        return 1;
+    }
+    if (WIFSIGNALED(status)) {
+        fprintf(stderr, "VERIFY: FAIL producer killed by signal %d\n", WTERMSIG(status));
+        return 1;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "VERIFY: FAIL producer exit status %d\n",
+                WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        return 1;
+    }
+    if (rc == 0)
+        printf("VERIFY: PASS (shared texture cycles color, fence-gated)\n");
     return rc;
 }

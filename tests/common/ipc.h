@@ -3,8 +3,7 @@
  * SPDX-License-Identifier: MIT
  *
  * Cross-process plumbing for the forked producer/consumer tests: SCM_RIGHTS
- * fd passing over a socketpair, and the fork harness (child runs `child`,
- * parent runs `parent`, exit code combines both).
+ * fd passing over a socketpair and an exec harness combining both exit codes.
  */
 
 #pragma once
@@ -68,7 +67,7 @@ static inline bool recv_with_fd(int sock, void* data, size_t len, int* fd) {
     return recv_with_fds(sock, data, len, fd, 1);
 }
 
-/* Exec harness: like run_fork_pair, but the peer runs in a FRESH process
+/* The peer runs in a fresh process
  * (fork + exec of argv[0] with `child_flag <sockfd>`) rather than a bare
  * forked one. D3DMetal needs that: MTLCompilerService is unreachable across a
  * bare fork, and some framework versions build a Metal pipeline during
@@ -88,9 +87,22 @@ static inline int run_exec_pair(const char* tag, const char* self,
         fprintf(stderr, "%s: socketpair FAILED: %s\n", tag, strerror(errno));
         return 1;
     }
+    /* A peer can exit before the first send. Return EPIPE to the caller
+     * so the parent can reap the child and report both statuses. */
+    const int enabled = 1;
+    for (int fd : sv) {
+        if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) != 0) {
+            fprintf(stderr, "%s: SO_NOSIGPIPE FAILED: %s\n", tag, strerror(errno));
+            close(sv[0]);
+            close(sv[1]);
+            return 1;
+        }
+    }
     pid_t pid = fork();
     if (pid < 0) {
         fprintf(stderr, "%s: fork FAILED: %s\n", tag, strerror(errno));
+        close(sv[0]);
+        close(sv[1]);
         return 1;
     }
     if (pid == 0) {
@@ -105,54 +117,19 @@ static inline int run_exec_pair(const char* tag, const char* self,
     int prc = parent(sv[0]);
     close(sv[0]);
     int status = 0;
-    waitpid(pid, &status, 0);
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited < 0) {
+        fprintf(stderr, "%s: waitpid FAILED: %s\n", tag, strerror(errno));
+        return 1;
+    }
+    if (WIFSIGNALED(status))
+        fprintf(stderr, "%s: peer killed by signal %d\n", tag, WTERMSIG(status));
     int crc = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
-    if (prc == 77 || crc == 77) {
-        fprintf(stderr, "%s: SKIP (parent=%d child=%d)\n", tag, prc, crc);
-        return 77;
-    }
-    if (prc != 0 || crc != 0) {
-        fprintf(stderr, "%s: FAIL (parent=%d child=%d)\n", tag, prc, crc);
-        return 1;
-    }
-    return 0;
-}
-
-/* Fork harness: the child runs `child(sock)`, the parent runs `parent(sock)`,
- * then the child is reaped. Each side does its own dmn_init. Returns 0 only
- * when both sides returned 0. */
-static inline int run_fork_pair(const char* tag, int (*parent)(int),
-                                int (*child)(int)) {
-    /* Unbuffered so parent and child output stays ordered and survives the
-     * child's _exit (which skips stdio flushing). */
-    setvbuf(stdout, nullptr, _IONBF, 0);
-    setvbuf(stderr, nullptr, _IONBF, 0);
-    int sv[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
-        fprintf(stderr, "%s: socketpair FAILED: %s\n", tag, strerror(errno));
-        return 1;
-    }
-    pid_t pid = fork();
-    if (pid < 0) {
-        fprintf(stderr, "%s: fork FAILED: %s\n", tag, strerror(errno));
-        return 1;
-    }
-    if (pid == 0) {
-        close(sv[0]);
-        int rc = child(sv[1]);
-        close(sv[1]);
-        _exit(rc);
-    }
-    close(sv[1]);
-    int prc = parent(sv[0]);
-    close(sv[0]);
-    int status = 0;
-    waitpid(pid, &status, 0);
-    int crc = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
-    /* 77 is meson's "skipped": either side may report it after finding the
-     * loaded D3DMetal does not implement something the exchange needs (see
-     * common/skip.h). Its peer then fails on the half-finished handshake, which
-     * is a consequence, not a result — so a skip from either side wins. */
+    /* Either side can find an unsupported API. Its peer may then fail
+     * because the handshake was interrupted, so the skip wins. */
     if (prc == 77 || crc == 77) {
         fprintf(stderr, "%s: SKIP (parent=%d child=%d)\n", tag, prc, crc);
         return 77;

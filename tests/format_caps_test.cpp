@@ -1,8 +1,7 @@
 // format_caps_test: does CheckFormatSupport report real per-format
-// capabilities rather than D3DMetal's all-bits-or-nothing answer?  D3DMetal
-// natively returns 0xffffffff for any format it recognizes and 0 for any it
-// does not, so every assertion below that distinguishes two bits within one
-// format fails against the unhooked path.  Also checks that CheckFeatureSupport
+// capabilities? Older D3DMetal versions return 0xffffffff for any format they
+// recognize. Newer ones omit some working features, including packed B5 UAVs.
+// Also checks that CheckFeatureSupport
 // agrees with CheckFormatSupport (they are the same query in D3D11) and that
 // features we do not own still reach D3DMetal.
 #include <d3d11_2.h>
@@ -169,11 +168,32 @@ int main(){
         D3D11_FORMAT_SUPPORT_SHADER_SAMPLE|D3D11_FORMAT_SUPPORT_RENDER_TARGET|
         D3D11_FORMAT_SUPPORT_BLENDABLE,0);
 
-    // Packed 16-bit formats are resolvable and take typed UAVs, as on WARP.
-    expect_bits(dev.ptr(),DXGI_FORMAT_B5G6R5_UNORM,"B5G6R5_UNORM",
+    // Both B5 formats work even where native CheckFormatSupport omits UAVs.
+    const UINT b5 =
         D3D11_FORMAT_SUPPORT_RENDER_TARGET|D3D11_FORMAT_SUPPORT_BLENDABLE|
         D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE|
-        D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW,0);
+        D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW;
+    expect_bits(dev.ptr(),DXGI_FORMAT_B5G6R5_UNORM,"B5G6R5_UNORM",b5,0);
+    expect_bits(dev.ptr(),DXGI_FORMAT_B5G5R5A1_UNORM,"B5G5R5A1_UNORM",b5,0);
+    expect_bits(dev.ptr(),DXGI_FORMAT_B4G4R4A4_UNORM,"B4G4R4A4_UNORM",
+        D3D11_FORMAT_SUPPORT_SHADER_SAMPLE|D3D11_FORMAT_SUPPORT_SHADER_LOAD,
+        D3D11_FORMAT_SUPPORT_RENDER_TARGET|D3D11_FORMAT_SUPPORT_BLENDABLE);
+    // B4 typed access varies by framework. Its three D3D11 answers must agree.
+    for(DXGI_FORMAT f : {DXGI_FORMAT_B5G6R5_UNORM,DXGI_FORMAT_B5G5R5A1_UNORM,
+                         DXGI_FORMAT_B4G4R4A4_UNORM}){
+        UINT direct=0;
+        D3D11_FEATURE_DATA_FORMAT_SUPPORT fs={f,0};
+        D3D11_FEATURE_DATA_FORMAT_SUPPORT2 fs2={f,0};
+        const UINT typed=D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD|D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE;
+        expect(dev->CheckFormatSupport(f,&direct)==S_OK &&
+               dev->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT,&fs,sizeof(fs))==S_OK &&
+               dev->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2,&fs2,sizeof(fs2))==S_OK &&
+               fs.OutFormatSupport==direct && (fs2.OutFormatSupport2&typed)==
+               ((direct&D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW)?typed:0),
+               "inconsistent packed D3D11 format queries");
+        printf("PACKEDCAPS: format=%u direct=%08x support=%08x support2=%08x\n",
+               f,direct,fs.OutFormatSupport,fs2.OutFormatSupport2);
+    }
 
     // Integer formats: writable and MSAA-able, never blendable or resolvable.
     expect_bits(dev.ptr(),DXGI_FORMAT_R32G32B32A32_UINT,"RGBA32_UINT",

@@ -26,6 +26,21 @@
 
 /* == Types the vendored headers lack ====================================== */
 
+constexpr D3D12_FEATURE kDmnOptions9 = (D3D12_FEATURE)37;
+constexpr D3D12_FEATURE kDmnOptions11 = (D3D12_FEATURE)40;
+struct DmnOptions9 {
+    BOOL MeshShaderPipelineStatsSupported;
+    BOOL MeshShaderSupportsFullRangeRenderTargetArrayIndex;
+    BOOL AtomicInt64OnTypedResourceSupported;
+    BOOL AtomicInt64OnGroupSharedSupported;
+    BOOL DerivativesInMeshAndAmplificationShadersSupported;
+    UINT WaveMMATier;
+};
+struct DmnOptions11 {
+    BOOL AtomicInt64OnDescriptorHeapResourceSupported;
+};
+static_assert(sizeof(DmnOptions9) == 24 && sizeof(DmnOptions11) == 4);
+
 typedef struct D3D12_MIP_REGION {
     UINT Width;
     UINT Height;

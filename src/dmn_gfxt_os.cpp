@@ -8,8 +8,25 @@
  * per call and owned by D3DMetal.
  */
 
+#include <optional>
+
 #include "dmn_gfxt.h"
 #include "dmn_log.h"
+
+static void log_interface_version(const char* factory,
+                                  GFXTInterfaceVersion requested,
+                                  GFXTInterfaceVersion supplied,
+                                  std::optional<void*> mtlDevice = {}) {
+    if (mtlDevice)
+        DMN_INFO("%s(requested=%u, supplied=%u, mtlDevice=%p)",
+                 factory, requested.version, supplied.version, *mtlDevice);
+    else
+        DMN_INFO("%s(requested=%u, supplied=%u)",
+                 factory, requested.version, supplied.version);
+    if (requested.version > supplied.version)
+        DMN_WARN("%s requested version %u is newer than supplied version %u",
+                 factory, requested.version, supplied.version);
+}
 
 DmnGFXT::DmnGFXT()
     : events_(new DmnGFXTEvent()),
@@ -24,50 +41,50 @@ DmnGFXT::~DmnGFXT() = default;
 
 GFXTMonitorInterface*
 DmnGFXT::CreateMonitorInterface(const GFXTInterfaceVersion& v) {
-    DMN_INFO("CreateMonitorInterface(version=%u)", v.version);
+    log_interface_version(__func__, v, monitor_->Version());
     return monitor_.get();
 }
 
 GFXTRegistryInterface*
 DmnGFXT::CreateRegistryInterface(const GFXTInterfaceVersion& v) {
-    DMN_INFO("CreateRegistryInterface(version=%u)", v.version);
+    log_interface_version(__func__, v, registry_->Version());
     return registry_.get();
 }
 
 GFXTEventInterface*
 DmnGFXT::CreateEventInterface(const GFXTInterfaceVersion& v) {
-    DMN_INFO("CreateEventInterface(version=%u)", v.version);
+    log_interface_version(__func__, v, events_->Version());
     return events_.get();
 }
 
 GFXTSwapchainInterface*
 DmnGFXT::CreateSwapchainInterface(const GFXTInterfaceVersion& v,
                                   void* mtlDevice) {
-    DMN_INFO("CreateSwapchainInterface(version=%u, mtlDevice=%p)",
-             v.version, mtlDevice);
-    return new DmnGFXTSwapchain(mtlDevice);
+    auto* swapchain = new DmnGFXTSwapchain(mtlDevice);
+    log_interface_version(__func__, v, swapchain->Version(), mtlDevice);
+    return swapchain;
 }
 
 GFXTAdapterInterface*
 DmnGFXT::CreateAdapterInterface(const GFXTInterfaceVersion& v) {
-    DMN_INFO("CreateAdapterInterface(version=%u)", v.version);
+    log_interface_version(__func__, v, adapters_->Version());
     return adapters_.get();
 }
 
 GFXTPathInterface*
 DmnGFXT::CreatePathInterface(const GFXTInterfaceVersion& v) {
-    DMN_INFO("CreatePathInterface(version=%u)", v.version);
+    log_interface_version(__func__, v, paths_->Version());
     return paths_.get();
 }
 
 GFXTAllocationInterface*
 DmnGFXT::CreateAllocationInterface(const GFXTInterfaceVersion& v) {
-    DMN_INFO("CreateAllocationInterface(version=%u)", v.version);
+    log_interface_version(__func__, v, allocations_->Version());
     return allocations_.get();
 }
 
 GFXTLibraryInterface*
 DmnGFXT::CreateLibraryInterface(const GFXTInterfaceVersion& v) {
-    DMN_INFO("CreateLibraryInterface(version=%u)", v.version);
+    log_interface_version(__func__, v, libraries_->Version());
     return libraries_.get();
 }

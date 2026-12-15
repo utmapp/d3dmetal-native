@@ -21,6 +21,7 @@
 
 #include "d3dmetal_native.h"
 #include "dmn_fence.h"
+#include "dmn_fence_diag.h"
 #include "dmn_log.h"
 #include "dmn_share.h"
 
@@ -72,6 +73,7 @@ extern "C" dmn_shared_fence_t dmn_shared_fence_open(
     f->map_size = need;
     f->slot = reinterpret_cast<volatile uint32_t*>(map);
     f->initial = handle->initial_value;
+    DMN_FENCE_COUNT(mappings_created);
     return f;
 }
 
@@ -79,6 +81,7 @@ extern "C" void dmn_shared_fence_close(dmn_shared_fence_t f) {
     if (!f)
         return;
     dmn_share_unmap(f->map, f->map_size);
+    DMN_FENCE_COUNT(mappings_released);
     delete f;
 }
 

@@ -78,14 +78,25 @@ extern "C" void dmn_log_impl(dmn_log_level level, const char* fmt, ...) {
     char buf[1024];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, ap);
+    int length = vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
 
+    /* dyld errors may include every attempted path. Preserve the full
+     * diagnostic without allocating for ordinary log messages. */
+    char* extended = nullptr;
+    if (length >= (int)sizeof(buf)) {
+        va_start(ap, fmt);
+        if (vasprintf(&extended, fmt, ap) < 0)
+            extended = nullptr;
+        va_end(ap);
+    }
+    const char* message = extended ? extended : buf;
     std::lock_guard<std::mutex> lock(g_sink_mutex);
     if (g_sink) {
-        g_sink(level, buf, g_sink_ctx);
+        g_sink(level, message, g_sink_ctx);
     } else {
-        fprintf(stderr, "d3dmetal-native:%s: %s\n", level_tag(level), buf);
+        fprintf(stderr, "d3dmetal-native:%s: %s\n", level_tag(level), message);
         fflush(stderr);
     }
+    std::free(extended);
 }

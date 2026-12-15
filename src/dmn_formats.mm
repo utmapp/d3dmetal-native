@@ -150,7 +150,8 @@ void build_table(id<MTLDevice> dev, CapTable& t) {
     cap(MTLPixelFormatB5G6R5Unorm, kCapPacked16 | kCapWrite | kCapBufRdWr);
     cap(MTLPixelFormatA1BGR5Unorm, kCapPacked16);
     /* DXGI B4G4R4A4 is ABGR4Unorm with a different nibble order.  D3DMetal
-     * swizzles reads and typed UAV access, but render writes cannot be
+     * swizzles sampled reads. The D3D11 hook also filters typed UAV
+     * access on beta 4, which rotates those channels. Render writes cannot be
      * swizzled, so a target of it comes back channel-rotated
      * (packed-rt-test): no Color. */
     cap(MTLPixelFormatABGR4Unorm, kCapFilter | kCapSparse | kCapWrite | kCapBufRdWr);

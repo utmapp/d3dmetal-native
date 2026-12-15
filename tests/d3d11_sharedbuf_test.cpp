@@ -2,8 +2,9 @@
  * D3D11 shared-buffer round trip through the standard D3D11 APIs: create a
  * buffer with D3D11_RESOURCE_MISC_SHARED, GPU-write a value into it via
  * ClearUnorderedAccessViewUint, export it with IDXGIResource::GetSharedHandle,
- * confirm the GPU write reached the shared memory (read via the handle's fd),
- * and re-import it with OpenSharedResource.
+ * and copy it back through OpenSharedResource. The 4 KiB logical buffer is
+ * shorter than its shared mapping. Do not add a CPU wait between the clear
+ * and the copy: that would hide missing same-context GPU hazard tracking.
  *
  * Prints "SHAREDBUF11: PASS" and exits 0 on success.
  */
@@ -88,10 +89,15 @@ int main() {
     ctx->Flush();
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     CK(ctx->Map(staging.ptr(), 0, D3D11_MAP_READ, 0, &mapped), "Map(staging)");
-    uint32_t got = *(const uint32_t*)mapped.pData;
+    const auto* words = static_cast<const uint32_t*>(mapped.pData);
+    size_t matches = 0;
+    for (UINT i = 0; i < ud.Buffer.NumElements; ++i)
+        matches += words[i] == kMagic;
+    const uint32_t got = words[0];
     ctx->Unmap(staging.ptr(), 0);
 
-    bool ok = got == kMagic;
+    const bool ok = matches == ud.Buffer.NumElements;
+    printf("SHAREDBUF11: %zu/%u words matched\n", matches, ud.Buffer.NumElements);
     printf("SHAREDBUF11: GPU wrote 0x%08x, read 0x%08x via imported handle -> %s\n",
            kMagic, got, ok ? "OK" : "MISMATCH");
     printf("SHAREDBUF11: %s\n", ok ? "PASS" : "FAIL");

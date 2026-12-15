@@ -42,14 +42,19 @@
  * textures is bounded by the pool rather than a leak, and lifecycle-churn is
  * where that is measured.
  *
- * Windowless, single process, no pixels. Prints "COM-CONTRACT: PASS".
+ * Windowless, single process. NT export checks use CPU mappings of the
+ * shared storage. Prints "COM-CONTRACT: PASS".
  */
 
 #define T_TAG "COM-CONTRACT"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/mman.h>
 
 #include <windows.h>
 #include <d3d11_4.h>
@@ -81,7 +86,7 @@ constexpr int kResolveReps = 64;
  * on a framework it passes on when run alone. */
 constexpr unsigned kDeathWaitMs = 30000;
 
-HRESULT make_shared_texture(ID3D11Device* dev, Com<ID3D11Texture2D>& out) {
+HRESULT make_texture(ID3D11Device* dev, Com<ID3D11Texture2D>& out, UINT misc) {
     D3D11_TEXTURE2D_DESC td = {};
     td.Width = kW;
     td.Height = kH;
@@ -91,7 +96,7 @@ HRESULT make_shared_texture(ID3D11Device* dev, Com<ID3D11Texture2D>& out) {
     td.SampleDesc = {1, 0};
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+    td.MiscFlags = misc;
     return dev->CreateTexture2D(&td, nullptr, &out);
 }
 
@@ -101,7 +106,7 @@ int check_identity_through_views(ID3D11Device* dev) {
      * teaches the library how this D3DMetal's views count references — so what
      * follows runs against a fully armed library, as the field does. */
     Com<ID3D11Texture2D> tex;
-    CK(make_shared_texture(dev, tex), "CreateTexture2D(MISC_SHARED)");
+    CK(make_texture(dev, tex, D3D11_RESOURCE_MISC_SHARED), "CreateTexture2D(MISC_SHARED)");
 
     void* id_res = dmn_com_identity(tex.ptr());
     EXPECT(id_res != nullptr, "identity of a shared texture is null");
@@ -145,6 +150,19 @@ int check_identity_through_views(ID3D11Device* dev) {
                "identity through a view changed under repetition");
         EXPECT(dmn_com_identity(tex.ptr()) == id_res,
                "identity of a resource changed under repetition");
+
+        /* Exercise both entry points. A temporary IDXGIResource1 must give
+         * back its references to the texture and the original DXGI view. */
+        IUnknown* source = i % 2 ? static_cast<IUnknown*>(v1.ptr()) : tex.ptr();
+        Com<IDXGIResource1> nt;
+        CK(source->QueryInterface(__uuidof(IDXGIResource1), (void**)&nt),
+           "QI(IDXGIResource1) through texture or DXGI view");
+        EXPECT(nt && dmn_com_identity(nt.ptr()) == id_res,
+               "IDXGIResource1 changed resource identity");
+        Com<IUnknown> a, b;
+        CK(tex->QueryInterface(__uuidof(IUnknown), (void**)&a), "texture IUnknown");
+        CK(nt->QueryInterface(__uuidof(IUnknown), (void**)&b), "IDXGIResource1 IUnknown");
+        EXPECT(a && a.ptr() == b.ptr(), "IDXGIResource1 changed IUnknown identity");
     }
     const unsigned long res_after = dmn_com_refs(tex.ptr());
     const unsigned long view_after = dmn_com_refs(v1.ptr());
@@ -170,6 +188,170 @@ int check_identity_through_views(ID3D11Device* dev) {
                DXN_SHARED_TEXTURE_MAGIC,
            "GetSharedHandle through a view did not return our POD");
     printf(T_TAG ": legacy export agrees through either view: OK\n");
+    return 0;
+}
+
+/* One NT handle owns one fd. Keep early returns just as leak-free as the
+ * successful path, which additionally verifies that each close took effect. */
+struct TextureHandle {
+    HANDLE h = nullptr;
+    TextureHandle() = default;
+    TextureHandle(const TextureHandle&) = delete;
+    TextureHandle& operator=(const TextureHandle&) = delete;
+    ~TextureHandle() { if (h) dmn_shared_handle_close(h); }
+
+    const dxn_shared_texture* pod() const {
+        return static_cast<const dxn_shared_texture*>(h);
+    }
+    bool valid(UINT flags) const {
+        if (!dxn_shared_check(h, DXN_SHARED_TEXTURE_MAGIC, sizeof(dxn_shared_texture)))
+            return false;
+        const auto& p = *pod();
+        return p.fd >= 0 && fcntl(p.fd, F_GETFD) >= 0 &&
+               p.meta.width == kW && p.meta.height == kH &&
+               p.meta.dxgi_format == DXGI_FORMAT_B8G8R8A8_UNORM &&
+               p.meta.misc_flags == flags && p.plane_count == 1 &&
+               p.planes[0].offset == 0 && p.planes[0].pitch == kW * 4 &&
+               p.size == p.planes[0].pitch * kH;
+    }
+    bool close() {
+        const int fd = pod()->fd;
+        const dmn_result rc = dmn_shared_handle_close(h);
+        h = nullptr;
+        return rc == DMN_SUCCESS && fcntl(fd, F_GETFD) == -1 && errno == EBADF;
+    }
+};
+
+struct TextureMapping {
+    size_t size;
+    volatile uint32_t* words;
+    explicit TextureMapping(const dxn_shared_texture& p)
+        : size(p.size), words(static_cast<volatile uint32_t*>(
+              mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, p.fd, 0))) {}
+    ~TextureMapping() {
+        if (words != MAP_FAILED)
+            munmap((void*)words, size);
+    }
+};
+
+constexpr DWORD kReadWrite = DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE;
+
+/* The native interface may support more operations. CreateSubresourceSurface
+ * is never patched on native views, so its image distinguishes the fallback. */
+bool is_fallback(IDXGIResource1* view) {
+    Dl_info method{}, wrapper{};
+    void** slots = *reinterpret_cast<void***>(view);
+    return dladdr(slots[dmn_vindex(&IDXGIResource1::CreateSubresourceSurface)], &method) &&
+           dladdr((void*)&dmn_init, &wrapper) && method.dli_fbase == wrapper.dli_fbase;
+}
+
+/* The fallback only provides unnamed read/write exports. A declined request
+ * must clear the output so a stale handle cannot be mistaken for a new one. */
+int check_declined_exports(IDXGIResource1* view) {
+    SECURITY_ATTRIBUTES attr{};
+    attr.nLength = sizeof(attr);
+    auto declined = [&](const SECURITY_ATTRIBUTES* attrs, DWORD access,
+                        const WCHAR* name, HRESULT expected) {
+        HANDLE h = &attr;
+        const HRESULT hr = view->CreateSharedHandle(attrs, access, name, &h);
+        if (h && h != &attr)
+            dmn_shared_handle_close(h);
+        return hr == expected && !h;
+    };
+    EXPECT(view->CreateSharedHandle(nullptr, kReadWrite, nullptr, nullptr) == E_INVALIDARG,
+           "null export output accepted");
+    EXPECT(declined(nullptr, kReadWrite, u"named", E_NOTIMPL), "named export");
+    EXPECT(declined(&attr, kReadWrite, nullptr, E_NOTIMPL), "security attributes");
+    EXPECT(declined(nullptr, DXGI_SHARED_RESOURCE_READ, nullptr, DXGI_ERROR_UNSUPPORTED),
+           "read-only export");
+    EXPECT(view->QueryInterface(__uuidof(IDXGIResource1), nullptr) == E_POINTER,
+           "null interface output accepted");
+    Com<IDXGISurface2> surface;
+    EXPECT(view->CreateSubresourceSurface(0, &surface) == E_NOTIMPL && !surface &&
+           view->CreateSubresourceSurface(1, &surface) == E_INVALIDARG && !surface,
+           "unsupported subresource surface");
+    return 0;
+}
+
+/* The footprint x4 workload exercises the wrapper's repeated-export contract.
+ * The keyed case uses a single NT export and passes a key to the importer. */
+int check_nt_exports(ID3D11Device1* dev, bool keyed) {
+    const UINT flags = keyed ? D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
+                               D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX
+                             : D3D11_RESOURCE_MISC_SHARED;
+    const int n = keyed ? 1 : 4;
+    TextureHandle handles[4], again;
+    {
+        Com<ID3D11Texture2D> tex;
+        CK(make_texture(dev, tex, flags), "CreateTexture2D for NT export");
+        EXPECT(tex, "null NT producer");
+        void* id = dmn_com_identity(tex.ptr());
+        Com<IDXGIResource1> view;
+        CK(tex->QueryInterface(__uuidof(IDXGIResource1), (void**)&view), "producer R1");
+        EXPECT(view && id, "missing producer view or identity");
+        if (!keyed) {
+            Com<IDXGIResource> base;
+            CK(tex->QueryInterface(__uuidof(IDXGIResource), (void**)&base), "legacy view");
+            EXPECT(base, "null legacy view");
+            HANDLE initial = nullptr, inherited = nullptr;
+            CK(base->GetSharedHandle(&initial), "legacy export");
+            CK(view->GetSharedHandle(&inherited), "legacy export through IDXGIResource1");
+            EXPECT(initial && inherited == initial &&
+                   dmn_shared_handle_close(inherited) == DMN_ERROR_INVALID_ARGUMENT,
+                   "legacy handle changed ownership");
+            if (is_fallback(view.ptr()) && check_declined_exports(view.ptr()))
+                return 1;
+        }
+        tex = nullptr;
+        EXPECT(dmn_com_identity(view.ptr()) == id, "view lost its owner");
+        for (int i = 0; i < n; ++i) {
+            CK(view->CreateSharedHandle(nullptr, kReadWrite, nullptr, &handles[i].h),
+               "NT texture export");
+            EXPECT(handles[i].valid(flags), "invalid NT texture descriptor");
+            for (int j = 0; j < i; ++j)
+                EXPECT(handles[i].h != handles[j].h &&
+                       handles[i].pod()->fd != handles[j].pod()->fd,
+                       "two NT exports shared one handle or fd");
+        }
+        if (keyed) {
+            Com<IDXGIKeyedMutex> mutex;
+            CK(view->QueryInterface(__uuidof(IDXGIKeyedMutex), (void**)&mutex), "producer mutex");
+            EXPECT(mutex && mutex->AcquireSync(0, 500) == S_OK &&
+                   mutex->ReleaseSync(17) == S_OK, "producer key handoff");
+        }
+    }
+    for (int i = 1; i < n; ++i)
+        EXPECT(handles[i].close(), "sibling NT close failed");
+    {
+        Com<ID3D11Texture2D> opened;
+        CK(dev->OpenSharedResource1(handles[0].h, __uuidof(ID3D11Texture2D),
+                                    (void**)&opened), "NT open after producer release");
+        EXPECT(opened, "null NT import");
+        Com<IDXGIResource1> view;
+        CK(opened->QueryInterface(__uuidof(IDXGIResource1), (void**)&view), "imported R1");
+        EXPECT(view && dmn_com_identity(view.ptr()) == dmn_com_identity(opened.ptr()),
+               "imported view lost its resource identity");
+        CK(view->CreateSharedHandle(nullptr, kReadWrite, nullptr, &again.h), "NT re-export");
+        EXPECT(again.valid(flags) && again.h != handles[0].h &&
+               again.pod()->fd != handles[0].pod()->fd, "invalid re-export");
+        TextureMapping a(*handles[0].pod()), b(*again.pod());
+        EXPECT(a.words != MAP_FAILED && b.words != MAP_FAILED, "NT mapping failed");
+        Com<IDXGIKeyedMutex> mutex;
+        if (keyed) {
+            CK(view->QueryInterface(__uuidof(IDXGIKeyedMutex), (void**)&mutex), "import mutex");
+            EXPECT(mutex && mutex->AcquireSync(17, 500) == S_OK, "import lost producer key");
+        }
+        *a.words = 0x12345678;
+        EXPECT(*b.words == 0x12345678, "producer write missing from re-export");
+        *b.words = 0x87654321;
+        EXPECT(*a.words == 0x87654321, "re-export write missing from producer");
+        if (keyed)
+            EXPECT(mutex->ReleaseSync(0) == S_OK, "import key release failed");
+    }
+    EXPECT(handles[0].close() && again.valid(flags) && again.close(),
+           "NT handles did not close independently");
+    printf(T_TAG ": IDXGIResource1 x%d flags=0x%x lifetime, re-export, alias and close: OK\n",
+           n, flags);
     return 0;
 }
 
@@ -256,7 +438,7 @@ int check_no_identity_reuse(ID3D11Device* dev) {
     void* released_id = nullptr;
     {
         Com<ID3D11Texture2D> tex;
-        CK(make_shared_texture(dev, tex), "CreateTexture2D(MISC_SHARED)");
+        CK(make_texture(dev, tex, D3D11_RESOURCE_MISC_SHARED), "CreateTexture2D(MISC_SHARED)");
         released_id = dmn_com_identity(tex.ptr());
         Com<IDXGIResource> v;
         CK(tex->QueryInterface(__uuidof(IDXGIResource), (void**)&v), "QI view");
@@ -264,34 +446,26 @@ int check_no_identity_reuse(ID3D11Device* dev) {
         CK(v->GetSharedHandle(&h), "GetSharedHandle");
     }
 
-    D3D11_TEXTURE2D_DESC td = {};
-    td.Width = kW;
-    td.Height = kH;
-    td.MipLevels = 1;
-    td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    td.SampleDesc = {1, 0};
-    td.Usage = D3D11_USAGE_DEFAULT;
-    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    td.MiscFlags = 0; /* plain: nothing about it is shared */
-
     int reused = 0;
     for (int i = 0; i < 64; i++) {
         Com<ID3D11Texture2D> plain;
-        if (FAILED(dev->CreateTexture2D(&td, nullptr, &plain)) || !plain.ptr())
-            break;
-        if (dmn_com_identity(plain.ptr()) != released_id)
-            continue;
-        reused++;
+        CK(make_texture(dev, plain, 0), "CreateTexture2D(plain)");
+        EXPECT(plain.ptr(), "null plain texture");
+        Com<IDXGIResource1> nt;
+        HRESULT hr = plain->QueryInterface(__uuidof(IDXGIResource1), (void**)&nt);
+        EXPECT((hr == E_NOINTERFACE && !nt) || (hr == S_OK && nt && !is_fallback(nt.ptr())),
+               "shared IDXGIResource1 fallback exposed on a plain texture");
+        const bool same = dmn_com_identity(plain.ptr()) == released_id;
+        reused += same;
+        /* Exercise the unshared fallback even if the allocator never reuses
+         * the released identity during this run. */
         Com<IDXGIResource> v;
-        if (FAILED(plain->QueryInterface(__uuidof(IDXGIResource), (void**)&v)) ||
-            !v.ptr())
-            continue;
-        HANDLE h = nullptr;
+        CK(plain->QueryInterface(__uuidof(IDXGIResource), (void**)&v), "QI plain view");
+        EXPECT(v.ptr(), "null plain view");
+        HANDLE h = (HANDLE)1;
         if (SUCCEEDED(v->GetSharedHandle(&h))) {
-            fprintf(stderr, T_TAG ": a PLAIN texture reused a released shared "
-                    "resource's identity (%p) and exported handle %p — a stale "
-                    "registry entry answered for it\n", released_id, h);
+            fprintf(stderr, T_TAG ": GetSharedHandle succeeded on a plain "
+                    "texture (reused=%d, handle=%p)\n", same, h);
             return 1;
         }
     }
@@ -314,6 +488,11 @@ int run() {
        "D3D11CreateDevice");
 
     if (check_identity_through_views(dev.ptr()) != 0)
+        return 1;
+    Com<ID3D11Device1> dev1;
+    CK(dev->QueryInterface(__uuidof(ID3D11Device1), (void**)&dev1), "QI(ID3D11Device1)");
+    EXPECT(dev1, "null ID3D11Device1");
+    if (check_nt_exports(dev1.ptr(), false) || check_nt_exports(dev1.ptr(), true))
         return 1;
     if (check_no_identity_reuse(dev.ptr()) != 0)
         return 1;

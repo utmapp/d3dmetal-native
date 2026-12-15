@@ -40,6 +40,7 @@
 
 #include "d3dmetal_native.h"
 #include "dmn_formats.h"
+#include "dmn_fence_diag.h"
 #include "dmn_private.h"
 #include "dmn_share.h"
 
@@ -215,13 +216,19 @@ id<MTLBuffer> shared_buffer_over(id<MTLDevice> device, void* ptr, size_t mapped,
                                  size_t logical = 0) {
     const size_t report = (logical && logical <= mapped) ? logical : mapped;
     const size_t unmap_len = mapped;
-    return [device newBufferWithBytesNoCopy:ptr
+    id<MTLBuffer> buffer = [device newBufferWithBytesNoCopy:ptr
                                      length:report
                                     options:MTLResourceStorageModeShared
                                 deallocator:^(void* p, NSUInteger len) {
                                     (void)len;
-                                    munmap(p, unmap_len);
+                                    if (munmap(p, unmap_len) == 0)
+                                        DMN_FENCE_COUNT(backings_released);
+                                    else
+                                        DMN_FENCE_COUNT(errors);
                                 }];
+    if (buffer)
+        DMN_FENCE_COUNT(backings_created);
+    return buffer;
 }
 
 /* A linear texture does not necessarily retain its source MTLBuffer across all
@@ -236,6 +243,7 @@ void pin_buffer_to_texture(id<MTLTexture> tex, id<MTLBuffer> buf) {
 
 /* == Thread-local arm ===================================================== */
 thread_local DmnShareArm t_arm = {};
+thread_local void** t_fence_buffer = nullptr;
 
 /* == Same-process buffer alias cache ======================================
  * Two MTLBuffers over the same shm pages are invisible to Metal's hazard
@@ -300,10 +308,12 @@ bool alias_key_of(int fd, uint64_t off, AliasKey* out) {
     return true;
 }
 
-/* A live cached buffer for the window, +1, or nil. `need_len` is the mapped
- * span the caller would otherwise create — the cached object must cover it. */
+/* A live cached buffer for the window, +1, or nil. Compare the span Metal
+ * will address against [b length]. A texture can occupy a subrange, but
+ * CopyResource on a standalone buffer needs exactly the logical length.
+ * Only mmap/munmap need page rounding. */
 id<MTLBuffer> alias_cache_lookup(id<MTLDevice> device, int fd, uint64_t off,
-                                 size_t need_len) {
+                                 size_t need_len, bool exact = false) {
     AliasKey key;
     if (!alias_key_of(fd, off, &key))
         return nil;
@@ -322,7 +332,7 @@ id<MTLBuffer> alias_cache_lookup(id<MTLDevice> device, int fd, uint64_t off,
     if (!buf)
         return nil;
     id<MTLBuffer> b = (id<MTLBuffer>)buf;
-    if ([b device] != device || [b length] < need_len) {
+    if ([b device] != device || (exact ? [b length] != need_len : [b length] < need_len)) {
         [b release];
         return nil;
     }
@@ -1081,8 +1091,14 @@ id<MTLBuffer> substitute_buffer(id<MTLDevice> device, NSUInteger length) {
         }
         buf.label = @"dmn-shared-prod-buffer";
         sub_resource_track(buf);
-        alias_cache_store(fd, 0, buf); /* a same-process import must alias
-                                          THIS object, not a second mapping */
+        if (t_fence_buffer) {
+            /* Imports of a fence map the slot directly. No buffer alias
+             * lookup can ever reuse this unique shm name. */
+            *t_fence_buffer = [buf retain];
+            t_fence_buffer = nullptr;
+        } else {
+            alias_cache_store(fd, 0, buf);
+        }
 
         t_arm.captured = true;
         t_arm.out_fd   = fd;
@@ -1136,10 +1152,10 @@ id<MTLBuffer> substitute_buffer(id<MTLDevice> device, NSUInteger length) {
      * cross-process aliases always take it, and their ordering is the
      * exporting app's business (fences, keyed mutex). */
     id<MTLBuffer> buf =
-        alias_cache_lookup(device, fd, t_arm.existing_offset, mapped);
+        alias_cache_lookup(device, fd, t_arm.existing_offset, logical, /*exact=*/true);
     if (buf) {
         DMN_INFO("share: consumer buffer reuses cached impostor (off=%llu "
-                 "len=%zu)", (unsigned long long)t_arm.existing_offset, mapped);
+                 "len=%zu)", (unsigned long long)t_arm.existing_offset, logical);
         /* The cached object may have been created as a TEXTURE backing, whose
          * residency rides the texture — as a standalone buffer resource it
          * must be tracked itself. Idempotent for an already-tracked buffer. */
@@ -1360,30 +1376,33 @@ extern "C" void dmn_sub_resource_track(id res, int sparse) {
     sub_resource_track(res, sparse != 0);
 }
 
-/* Device dedicated path: -[dev newTextureWithDescriptor:] */
+/* Both device texture creators take the same descriptor. Beta 4 uses the
+ * shared selector for committed shared 2D textures. Keep the original
+ * selector on unarmed calls so native Metal sharing is unaffected. */
 id swz_dev_newtex(id self, SEL _cmd, MTLTextureDescriptor* desc) {
     IMP orig = lookup_orig(object_getClass(self), _cmd);
+    const char* creator = _cmd == @selector(newSharedTextureWithDescriptor:)
+        ? "dev_sharedtex" : "dev_newtex";
     char tb[160];
     if (id sp = dmn_sparse_try_substitute(self, desc)) {
-        trace_alloc("dev_newtex", true, 0, "SPARSE");
+        trace_alloc(creator, true, 0, "SPARSE");
         return sp;
     }
     if (t_arm.armed && t_arm.kind == DMN_SHARE_TEXTURE) {
         id<MTLTexture> sub = substitute((id<MTLDevice>)self, desc);
         if (sub) {
             t_arm.armed = false; /* disarm on first hit */
-            trace_alloc("dev_newtex", true, 0, tex_desc_str(desc, tb, sizeof tb));
+            trace_alloc(creator, true, 0, tex_desc_str(desc, tb, sizeof tb));
             return sub;
         }
-        DMN_WARN("share: armed dev newTextureWithDescriptor: not substituted; "
-                 "passing through");
+        DMN_WARN("share: armed dev %s not substituted; passing through", sel_getName(_cmd));
     }
     if (!orig) {
-        DMN_ERROR("share: no original for dev newTextureWithDescriptor:");
+        DMN_ERROR("share: no original for dev %s", sel_getName(_cmd));
         return nil;
     }
     id tex = ((id (*)(id, SEL, MTLTextureDescriptor*))orig)(self, _cmd, desc);
-    trace_alloc("dev_newtex", false,
+    trace_alloc(creator, false,
                 tex ? (unsigned long long)[(id<MTLTexture>)tex allocatedSize] : 0,
                 tex_desc_str(desc, tb, sizeof tb));
     /* The view guard must be installed before a view is taken of a texture
@@ -2215,6 +2234,7 @@ id swz_dev_newqdesc(id self, SEL _cmd, id desc) {
 void swizzle_device_class(Class cls) {
     static const SwizzleJob jobs[] = {
         { @selector(newTextureWithDescriptor:), (IMP)swz_dev_newtex },
+        { @selector(newSharedTextureWithDescriptor:), (IMP)swz_dev_newtex },
         { @selector(newBufferWithLength:options:), (IMP)swz_dev_newbuf },
         { @selector(newHeapWithDescriptor:), (IMP)swz_dev_newheap },
         { @selector(newCommandQueue), (IMP)swz_dev_newq },
@@ -2238,6 +2258,31 @@ void arm_reset() {
 } // namespace
 
 /* == dmn_share.h entry points ============================================= */
+
+void dmn_share_capture_fence_buffer(void** out) {
+    t_fence_buffer = out;
+}
+
+void dmn_share_retire_fence_buffer(void* buffer) {
+    if (!buffer)
+        return;
+    id<MTLBuffer> buf = (id<MTLBuffer>)buffer;
+    if (@available(macOS 15.0, *)) {
+        std::lock_guard<std::mutex> lk(g_sub_lock);
+        for (const auto& e : g_res_sets) {
+            if (e.device != [buf device])
+                continue;
+            id<MTLResidencySet> set = (id<MTLResidencySet>)e.set;
+            if ([set containsAllocation:buf]) {
+                [set removeAllocation:buf];
+                [set commit];
+            }
+            g_res_strikes.erase(buffer);
+            break;
+        }
+    }
+    [buf release];
+}
 
 void dmn_share_arm_producer(uint64_t extra_bytes) {
     dmn_dedicated_metal_alloc_begin();
@@ -2394,6 +2439,6 @@ void* dmn_share_map_fd(int fd, size_t size) {
 }
 
 void dmn_share_unmap(void* ptr, size_t size) {
-    if (ptr)
-        munmap(ptr, page_align(size));
+    if (ptr && munmap(ptr, page_align(size)) != 0)
+        DMN_FENCE_COUNT(errors);
 }

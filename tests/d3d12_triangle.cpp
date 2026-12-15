@@ -47,6 +47,7 @@
 #include "d3dmetal_native.h"
 #include "cocoa_window.h"
 #include "common/com.h"
+#include "common/compile.h"
 #include "common/ipc.h"
 #include "common/util.h"
 
@@ -233,9 +234,8 @@ public:
     bool render() {
         if (!m_init)
             return false;
-        if (!populateAndExecute())
+        if (!populateAndExecute() || !waitForGpu())
             return false;
-        waitForGpu();
 
         if (g_validate && !m_shareDone) {
             if (m_shared) {
@@ -249,11 +249,14 @@ public:
         }
 
         HRESULT hr = m_swapchain->Present(1, 0);
-        if (FAILED(hr)) {
-            fprintf(stderr, "D3D12: Present FAILED 0x%08x\n", (unsigned)hr);
+        if (FAILED(hr) || (g_validate && hr != S_OK)) {
+            fprintf(stderr, "D3D12: Present #%u FAILED 0x%08x (device=0x%08x)\n",
+                    m_frameTotal + 1, (unsigned)hr,
+                    (unsigned)m_device->GetDeviceRemovedReason());
             return false;
         }
-        waitForGpu();
+        if (!waitForGpu())
+            return false;
         m_frameIndex = m_swapchain->GetCurrentBackBufferIndex();
         m_frameTotal++;
         return true;
@@ -353,25 +356,14 @@ private:
 
     bool loadAssets() {
         const char* src = m_textured ? g_shaderTex : g_shaderColor;
-        const size_t srcLen =
-            (m_textured ? sizeof(g_shaderTex) : sizeof(g_shaderColor)) - 1;
 
         if (!buildRootSignature())
             return false;
 
-        Com<ID3DBlob> vs, ps, err;
-        if (FAILED(D3DCompile(src, srcLen, "vs", nullptr, nullptr, "VSMain",
-                              "vs_5_0", 0, 0, &vs, &err))) {
-            fprintf(stderr, "D3D12: VS compile FAILED: %s\n",
-                    err ? (const char*)err->GetBufferPointer() : "?");
+        Com<ID3DBlob> vs, ps;
+        if (!t_compile_dxbc("D3D12", src, "vs", "VSMain", "vs_5_0", vs) ||
+            !t_compile_dxbc("D3D12", src, "ps", "PSMain", "ps_5_0", ps))
             return false;
-        }
-        if (FAILED(D3DCompile(src, srcLen, "ps", nullptr, nullptr, "PSMain",
-                              "ps_5_0", 0, 0, &ps, &err))) {
-            fprintf(stderr, "D3D12: PS compile FAILED: %s\n",
-                    err ? (const char*)err->GetBufferPointer() : "?");
-            return false;
-        }
 
         D3D12_INPUT_ELEMENT_DESC il[] = {
             {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0,
@@ -408,7 +400,7 @@ private:
                                        __uuidof(ID3D12GraphicsCommandList),
                                        (void**)&m_cmdList),
            "CreateCommandList");
-        m_cmdList->Close();
+        CK(m_cmdList->Close(), "cmdList Close (initial)");
 
         Vertex verts[3] = {
             {{0.0f, 0.8f, 0.0f}, {0.5f, 0.0f}, {1, 0, 0, 1}},
@@ -430,8 +422,7 @@ private:
 
         m_viewport = {0.0f, 0.0f, (float)m_width, (float)m_height, 0.0f, 1.0f};
         m_scissor = {0, 0, (LONG)m_width, (LONG)m_height};
-        waitForGpu();
-        return true;
+        return waitForGpu();
     }
 
     bool buildRootSignature() {
@@ -515,6 +506,11 @@ private:
         void* p = nullptr;
         D3D12_RANGE none = {0, 0};
         CK(out->Map(0, &none, &p), "Map(upload)");
+        if (!p) {
+            out->Unmap(0, &none);
+            fprintf(stderr, "D3D12: Map(upload) returned no data\n");
+            return false;
+        }
         memcpy(p, data, size);
         out->Unmap(0, nullptr);
         return true;
@@ -571,16 +567,22 @@ private:
         return true;
     }
 
-    void waitForGpu() {
+    bool waitForGpu() {
         const UINT64 target = ++m_fenceValue;
-        m_queue->Signal(m_fence.ptr(), target);
-        uint64_t start = now_ms();
-        while (m_fence->GetCompletedValue() < target) {
-            if (now_ms() - start > 5000) {
-                fprintf(stderr, "D3D12: waitForGpu timed out at %llu\n",
-                        (unsigned long long)target);
-                break;
+        HRESULT hr = m_queue->Signal(m_fence.ptr(), target);
+        const uint64_t start = now_ms();
+        for (;;) {
+            const UINT64 completed = m_fence->GetCompletedValue();
+            if (FAILED(hr) || completed == UINT64_MAX || now_ms() - start >= 5000) {
+                const char* reason = FAILED(hr) ? "Signal failed" :
+                    completed == UINT64_MAX ? "device removed" : "waitForGpu timed out";
+                fprintf(stderr, "D3D12: %s (target=%llu completed=%llu "
+                        "signal=0x%08x device=0x%08x)\n", reason, target,
+                        completed, (unsigned)hr, (unsigned)m_device->GetDeviceRemovedReason());
+                return false;
             }
+            if (completed >= target)
+                return true;
             struct timespec ns = {0, 200 * 1000};
             nanosleep(&ns, nullptr);
         }
@@ -590,11 +592,30 @@ private:
     bool readBackbuffer(uint8_t center[4], uint8_t corner[4]) {
         ID3D12Resource* rt = m_rt[m_frameIndex].ptr();
         D3D12_RESOURCE_DESC rd = rt->GetDesc();
+        if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+            rd.Width != m_width || rd.Height != m_height ||
+            rd.Format != DXGI_FORMAT_B8G8R8A8_UNORM || rd.SampleDesc.Count != 1) {
+            fprintf(stderr, "D3D12: unexpected backbuffer %llux%u format=%u "
+                    "dimension=%u samples=%u\n", rd.Width, rd.Height,
+                    (unsigned)rd.Format, (unsigned)rd.Dimension, rd.SampleDesc.Count);
+            return false;
+        }
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {};
         UINT rows = 0;
         UINT64 rowBytes = 0, total = 0;
         m_device->GetCopyableFootprints(&rd, 0, 1, 0, &fp, &rows, &rowBytes,
                                         &total);
+        const auto& layout = fp.Footprint;
+        if (fp.Offset != 0 || layout.Width != m_width || layout.Height != m_height ||
+            layout.Depth != 1 || layout.Format != rd.Format || rows != m_height ||
+            rowBytes != 4ull * m_width || layout.RowPitch < rowBytes ||
+            layout.RowPitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT != 0 ||
+            total == UINT64_MAX || total < (rows - 1ull) * layout.RowPitch + rowBytes) {
+            fprintf(stderr, "D3D12: invalid footprint offset=%llu rows=%u "
+                    "rowBytes=%llu pitch=%u total=%llu\n",
+                    fp.Offset, rows, rowBytes, layout.RowPitch, total);
+            return false;
+        }
 
         D3D12_HEAP_PROPERTIES hp = {};
         hp.Type = D3D12_HEAP_TYPE_READBACK;
@@ -635,11 +656,18 @@ private:
         CK(m_cmdList->Close(), "cmdList Close (rb)");
         ID3D12CommandList* lists[] = {m_cmdList.ptr()};
         m_queue->ExecuteCommandLists(1, lists);
-        waitForGpu();
+        if (!waitForGpu())
+            return false;
 
         void* p = nullptr;
         D3D12_RANGE all = {0, (SIZE_T)total};
         CK(readback->Map(0, &all, &p), "Map(readback)");
+        D3D12_RANGE none = {0, 0};
+        if (!p) {
+            readback->Unmap(0, &none);
+            fprintf(stderr, "D3D12: Map(readback) returned no data\n");
+            return false;
+        }
         auto px = [&](uint32_t x, uint32_t y, uint8_t out[4]) {
             const uint8_t* row =
                 (const uint8_t*)p + (uint64_t)y * fp.Footprint.RowPitch;
@@ -662,7 +690,6 @@ private:
                 fclose(f);
             }
         }
-        D3D12_RANGE none = {0, 0};
         readback->Unmap(0, &none);
         return true;
     }
@@ -673,7 +700,11 @@ private:
             return false;
         int centerLum = c[0] + c[1] + c[2];
         int cornerLum = corner[0] + corner[1] + corner[2];
-        bool ok = centerLum > cornerLum + 120;
+        // BGRA8 clear of (0.05, 0.05, 0.15, 1.0), allowing UNORM rounding.
+        const bool clear = std::abs(corner[0] - 38) <= 1 &&
+                           std::abs(corner[1] - 13) <= 1 &&
+                           std::abs(corner[2] - 13) <= 1 && corner[3] == 255;
+        bool ok = clear && centerLum > cornerLum + 120;
         printf("D3D12: center BGRA=%02x%02x%02x%02x corner=%02x%02x%02x "
                "(lum %d vs %d) %s\n",
                c[0], c[1], c[2], c[3], corner[0], corner[1], corner[2],
@@ -851,16 +882,24 @@ int main(int argc, char** argv) {
             if (g_maxFrames && app.frameTotal() >= g_maxFrames)
                 break;
         }
-        if (ret == 0 && !app.validated())
+        if (ret == 0 && !app.validated()) {
+            fprintf(stderr, "D3D12: validation incomplete after %u frames\n",
+                    app.frameTotal());
             ret = 1;
-        if (ret == 0 && g_validate && !shared)
-            printf("D3D12: PASS\n");
+        }
+        if (ret == 0 && g_validate && !shared) {
+            printf("D3D12: presented %u frames\n", app.frameTotal());
+            if (g_maxFrames && app.frameTotal() < g_maxFrames)
+                ret = 1;
+        }
     }
 
     dmn_window_destroy(dmnWindow);
     if (window)
         cocoa_window_destroy(window);
     cocoa_app_shutdown();
+    if (ret == 0 && g_validate && !shared)
+        printf("D3D12: PASS\n");
 
     if (shared) {
         close(sock); /* signals the producer (EOF) to exit */
