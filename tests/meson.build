@@ -636,3 +636,15 @@ d3d11_fence_cpu_signal = executable('d3d11-fence-cpu-signal-test',
   dependencies: [directx_native_hdr])
 test('d3d11-fence-cpu-signal', d3d11_fence_cpu_signal, env: ['DMN_LOG=info'],
      is_parallel: false, timeout: 120)
+
+# Windowless: a buffer placed on an imported heap costs its window and no
+# framework memory of its own (D3DMetal's committed-buffer pool), and a GPU
+# write through its virtual address lands in the window; heaps released
+# before their placements.
+heap_import_pool = executable('heap-import-pool-test',
+  ['heap_import_pool_test.cpp', 'metal_alloc_size.mm'],
+  include_directories: [test_native_inc, include_directories('../src')],
+  link_with: dmn_lib,
+  dependencies: [cocoa_deps, directx_native_hdr])
+test('heap-import-pool', heap_import_pool, env: ['DMN_LOG=warn'],
+     is_parallel: false, timeout: 300)

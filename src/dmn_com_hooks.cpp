@@ -405,9 +405,9 @@ bool attach_evict_sentinel(IUnknown* obj, void* id, int kind) {
 /* == The synthetic ID3D12Heap ============================================= */
 /* A SHARED heap (and every heap minted by dmn_open_existing_heap_from_fd) is
  * OUR COM object, never D3DMetal's, holding nothing but the shm object that
- * backs it. Placed creates on it are translated into armed
- * CreateCommittedResource calls whose Metal allocation is substituted with a
- * window into that object.
+ * backs it. Placed creates on it are translated into armed creates -- a
+ * buffer placed on a donor heap (see "Donor heaps"), anything else committed
+ * -- whose Metal allocation is substituted with a window into that object.
  *
  * Why the framework must not see the heap: D3DMetal implements an ID3D12Heap
  * as a buffer over its own MTLHeapTypePlacement heap, and a placed resource as
@@ -418,9 +418,25 @@ bool attach_evict_sentinel(IUnknown* obj, void* id, int kind) {
  * also must never RECEIVE this pointer: the placed hooks translate instead of
  * forwarding, and the residency hooks below filter it out of pageable arrays.
  *
- * The one D3D12 fidelity loss: a "placed" resource here is a committed one, so
- * ID3D12Resource::GetHeapProperties reports the heap's Properties (passed
- * through) but D3D12_HEAP_FLAG_NONE instead of SHARED. */
+ * The one D3D12 fidelity loss: a "placed" resource here is the framework's
+ * placed resource on a donor heap or a committed one, so
+ * ID3D12Resource::GetHeapProperties reports the donor's or the committed
+ * create's heap and flags (ALLOW_ONLY_BUFFERS | CREATE_NOT_ZEROED, or
+ * CREATE_NOT_ZEROED), never SHARED. */
+
+/* Identity of a donor-heap set (see "Donor heaps" below): one per device and
+ * heap properties. */
+struct DonorKey {
+    void* device; /* dmn_com_identity of the ID3D12Device */
+    D3D12_HEAP_TYPE type;
+    D3D12_CPU_PAGE_PROPERTY cpu;
+    D3D12_MEMORY_POOL pool;
+    bool operator==(const DonorKey& o) const {
+        return device == o.device && type == o.type && cpu == o.cpu &&
+               pool == o.pool;
+    }
+};
+void donor_release_uses(const std::vector<DonorKey>& keys);
 
 struct DmnSynthHeap;
 HRESULT STDMETHODCALLTYPE sheap_QueryInterface(DmnSynthHeap*, REFIID, void**);
@@ -451,6 +467,10 @@ struct DmnSynthHeap {
                              the caller, so placements are buffers only and are
                              not registered for export */
     IUnknown* device;     /* retained; GetDevice resolves through it */
+    /* Donor heaps this heap's buffer placements were made on (see "Donor
+     * heaps"); each entry is one use of that donor set, given back at
+     * destruction. Under g_donor_mtx. */
+    std::vector<struct DonorKey> donor_keys;
     /* Honest private-data storage: D3D releases stored interfaces at object
      * destruction, and callers (our own eviction machinery included, were it
      * ever pointed here) rely on that. Linear scan — a handful of entries. */
@@ -500,6 +520,7 @@ ULONG STDMETHODCALLTYPE sheap_Release(DmnSynthHeap* self) {
         for (auto& e : self->pd)
             if (e.iface)
                 e.iface->Release();
+        donor_release_uses(self->donor_keys);
         if (self->device)
             self->device->Release();
         if (self->fd >= 0)
@@ -2394,10 +2415,160 @@ D3D12_HEAP_PROPERTIES commit_props_for(const D3D12_HEAP_PROPERTIES& hp,
     return out;
 }
 
+/* == Donor heaps ==========================================================
+ * D3DMetal backs every committed buffer under 256 MiB with a range of a
+ * 256 MiB pool heap of its own, and a larger one with a heap of its own size.
+ * A buffer placed on a synthetic heap used to be made as a committed buffer
+ * whose Metal buffer is then substituted with a window into the heap's shm
+ * object, so the framework range it was given held nothing and stayed taken
+ * for as long as the buffer lived: every placed byte cost a second, resident
+ * byte of framework memory, wired at the first submission. The Neptune guest
+ * stages through such heaps, gigabytes of them live across a game's load,
+ * which doubled into a GPU out-of-memory.
+ *
+ * A placed resource takes no framework memory of its own: D3DMetal makes it
+ * as a buffer at its offset in the heap's own range, which is where the
+ * window is substituted. So a buffer placed on a synthetic heap is placed, at
+ * offset 0, on a real framework heap that only lends its validation and
+ * whose bytes nobody uses: a donor. Placed resources may alias, so one donor
+ * serves every placement of a device and heap properties at once; its size
+ * is a power of two at least as large as the largest placement it has had.
+ *
+ * A donor set lives while a synthetic heap that placed on it lives: those
+ * hold the device, so the set never keeps a device alive by itself. A
+ * placement keeps its donor alive by itself, as a placed resource keeps its
+ * heap in D3D12: D3DMetal's placed resources do not move the heap's public
+ * count, but the framework destroys the heap only after its last placement,
+ * so a placement that outlives its synthetic heap and the set
+ * still has its donor. The size is the guest's to name, so a donor is
+ * sought only for a placement that fits its synthetic heap: one never
+ * larger than twice the largest heap the guest holds. */
+struct DonorSet {
+    DonorKey key;
+    std::vector<ID3D12Heap*> heaps; /* ours, +1 each; back() is the largest */
+    uint64_t size = 0;              /* back()'s size */
+    size_t uses = 0;                /* synthetic heaps that placed on it */
+};
+std::mutex g_donor_mtx;
+std::vector<DonorSet*> g_donors; /* a handful: devices x heap properties */
+
+constexpr uint64_t kDonorMinBytes = 4ull << 20;
+
+uint64_t donor_size_for(uint64_t need) {
+    uint64_t sz = kDonorMinBytes;
+    while (sz < need && sz < (1ull << 62))
+        sz <<= 1;
+    return sz;
+}
+
+/* A donor heap at least `need` bytes for buffers placed on `sh` with
+ * properties `hp` through device `dev`, or nullptr (the caller then commits as
+ * before). Borrowed: the set holds it while `sh` lives. Never called armed —
+ * the donor's own framework allocation must not be substituted. */
+ID3D12Heap* donor_for(DmnSynthHeap* sh, ID3D12Device* dev,
+                      const D3D12_HEAP_PROPERTIES& hp, uint64_t need) {
+    if (!dev || !need || dmn_share_is_armed())
+        return nullptr;
+    const DonorKey key{dmn_com_identity(reinterpret_cast<IUnknown*>(dev)),
+                       hp.Type, hp.CPUPageProperty, hp.MemoryPoolPreference};
+    std::lock_guard<std::mutex> lk(g_donor_mtx);
+    DonorSet* set = nullptr;
+    for (DonorSet* d : g_donors)
+        if (d->key == key) {
+            set = d;
+            break;
+        }
+    if (!set || set->size < need) {
+        D3D12_HEAP_DESC hd{};
+        hd.SizeInBytes = donor_size_for(need);
+        hd.Properties = hp;
+        hd.Flags = (D3D12_HEAP_FLAGS)(D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS |
+                                      kHeapCreateNotZeroed);
+        ID3D12Heap* heap = nullptr;
+        HRESULT hr = dev->CreateHeap(&hd, __uuidof(ID3D12Heap),
+                                     reinterpret_cast<void**>(&heap));
+        if (FAILED(hr) || !heap) {
+            DMN_WARN("hooks: donor heap (%llu bytes, type %u) failed 0x%08x; "
+                     "placing on a synthetic heap as a committed resource",
+                     (unsigned long long)hd.SizeInBytes, (unsigned)hp.Type,
+                     (unsigned)hr);
+            return nullptr;
+        }
+        if (!set) {
+            set = new (std::nothrow) DonorSet();
+            if (!set) {
+                heap->Release();
+                return nullptr;
+            }
+            set->key = key;
+            g_donors.push_back(set);
+        }
+        set->heaps.push_back(heap);
+        set->size = hd.SizeInBytes;
+    }
+    bool counted = false;
+    for (const DonorKey& k : sh->donor_keys)
+        if (k == key) {
+            counted = true;
+            break;
+        }
+    if (!counted) {
+        sh->donor_keys.push_back(key);
+        set->uses++;
+    }
+    return set->heaps.back();
+}
+
+void donor_release_uses(const std::vector<DonorKey>& keys) {
+    std::vector<ID3D12Heap*> drop;
+    {
+        std::lock_guard<std::mutex> lk(g_donor_mtx);
+        for (const DonorKey& key : keys)
+            for (size_t i = 0; i < g_donors.size(); i++) {
+                DonorSet* d = g_donors[i];
+                if (!(d->key == key))
+                    continue;
+                if (--d->uses == 0) {
+                    drop.insert(drop.end(), d->heaps.begin(), d->heaps.end());
+                    g_donors.erase(g_donors.begin() + (ptrdiff_t)i);
+                    delete d;
+                }
+                break;
+            }
+    }
+    for (ID3D12Heap* h : drop) /* outside the lock: a framework destructor */
+        h->Release();
+}
+
+/* The donor for a buffer placement at `offset` on `sh`, or nullptr when the
+ * placement is not a buffer, is a validation call (no `out`), does not fit
+ * the heap (d12_place_on_synth refuses it), or no donor could be had. */
+template <class DescT>
+ID3D12Heap* donor_for_desc(DmnSynthHeap* sh, IUnknown* device, UINT64 offset,
+                           const DescT* desc, void** out) {
+    UINT64 end = 0;
+    if (!out || !desc || desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+        !desc->Width || __builtin_add_overflow(offset, desc->Width, &end) ||
+        end > sh->size)
+        return nullptr;
+    ID3D12Device* dev = nullptr;
+    if (FAILED(device->QueryInterface(__uuidof(ID3D12Device),
+                                      reinterpret_cast<void**>(&dev))) ||
+        !dev)
+        return nullptr;
+    ID3D12Heap* d = donor_for(sh, dev,
+                              commit_props_for(sh->desc.Properties,
+                                               desc->Flags),
+                              desc->Width);
+    dev->Release();
+    return d;
+}
+
 /* A placed create on a synthetic heap. The heap is ours, so the framework can
  * neither validate nor allocate for it — the create is translated into an
- * armed CreateCommittedResource (`commit`, built by the hook for its device
- * tier with the heap's Properties and kHeapCreateNotZeroed, since the
+ * armed create (`commit`, built by the hook for its device tier: a buffer is
+ * placed at offset 0 on a donor heap when one could be had, anything else is
+ * committed with the heap's Properties and kHeapCreateNotZeroed, since the
  * window bytes are the caller's and placed contents are undefined) whose Metal
  * allocation is substituted with a window into the heap's shm object:
  *
@@ -2619,13 +2790,18 @@ HRESULT STDMETHODCALLTYPE hook_d3d12_CreatePlacedResource(
      * whose Metal backing becomes a window into the heap's shm object. The
      * committed call goes through the public (hooked) vtable slot: the arm set
      * by the translation makes that hook pass straight through. */
-    if (DmnSynthHeap* sh = as_synth_heap(heap))
+    if (DmnSynthHeap* sh = as_synth_heap(heap)) {
+        ID3D12Heap* donor = donor_for_desc(sh, This, offset, desc, out);
         return d12_place_on_synth(sh, offset, desc, out, [&] {
+            if (donor) {
+                return orig(This, donor, 0, desc, state, clear, riid, out);
+            }
             D3D12_HEAP_PROPERTIES hp =
                 commit_props_for(sh->desc.Properties, desc->Flags);
             return This->CreateCommittedResource(&hp, kHeapCreateNotZeroed,
                                                  desc, state, clear, riid, out);
         });
+    }
     return orig(This, heap, offset, desc, state, clear, riid, out);
 }
 
@@ -2640,14 +2816,19 @@ HRESULT STDMETHODCALLTYPE hook_d3d12_CreatePlacedResource1(
         return E_FAIL;
     /* Same synthetic-heap translation as hook_d3d12_CreatePlacedResource,
      * through this device tier's committed create. */
-    if (DmnSynthHeap* sh = as_synth_heap(heap))
+    if (DmnSynthHeap* sh = as_synth_heap(heap)) {
+        ID3D12Heap* donor = donor_for_desc(sh, This, offset, desc, out);
         return d12_place_on_synth(sh, offset, desc, out, [&] {
+            if (donor) {
+                return orig(This, donor, 0, desc, state, clear, riid, out);
+            }
             D3D12_HEAP_PROPERTIES hp =
                 commit_props_for(sh->desc.Properties, desc->Flags);
             return This->CreateCommittedResource2(&hp, kHeapCreateNotZeroed,
                                                   desc, state, clear, nullptr,
                                                   riid, out);
         });
+    }
     return orig(This, heap, offset, desc, state, clear, riid, out);
 }
 
@@ -2667,8 +2848,13 @@ HRESULT STDMETHODCALLTYPE hook_d3d12_CreatePlacedResource2(
      * CreateCommittedResource3 — the layout is meaningless for buffers and
      * UNDEFINED is the only value its validation accepts, while
      * CreatePlacedResource2 tolerated whatever the app passed. */
-    if (DmnSynthHeap* sh = as_synth_heap(heap))
+    if (DmnSynthHeap* sh = as_synth_heap(heap)) {
+        ID3D12Heap* donor = donor_for_desc(sh, This, offset, desc, out);
         return d12_place_on_synth(sh, offset, desc, out, [&] {
+            if (donor) {
+                return orig(This, donor, 0, desc, layout, clear,
+                            num_castable, castable, riid, out);
+            }
             D3D12_HEAP_PROPERTIES hp =
                 commit_props_for(sh->desc.Properties, desc->Flags);
             const DMN_D3D12_BARRIER_LAYOUT lay =
@@ -2680,6 +2866,7 @@ HRESULT STDMETHODCALLTYPE hook_d3d12_CreatePlacedResource2(
                                                   num_castable, castable, riid,
                                                   out);
         });
+    }
     return orig(This, heap, offset, desc, layout, clear, num_castable,
                 castable, riid, out);
 }
