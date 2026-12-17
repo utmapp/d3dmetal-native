@@ -353,11 +353,15 @@ DMN_MS_ABI int32_t D3D11CreateDevice(void* adapter, uint32_t driverType, void* s
                           void** outContext) {
     if (dmn_ensure_init() != DMN_SUCCESS || !g_dmn_api.D3D11CreateDevice)
         return kEFail;
+    const dmn_d3d11_create_args args = {adapter, driverType, software, flags,
+                                        featureLevels, numLevels, sdkVersion};
+    if (dmn_hooks_reuse_d3d11_device(&args, outDevice, outLevel, outContext))
+        return 0;
     int32_t hr = g_dmn_api.D3D11CreateDevice(adapter, driverType, software, flags,
                                              featureLevels, numLevels, sdkVersion,
                                              outDevice, outLevel, outContext);
     if (hr >= 0 && outDevice && *outDevice)
-        dmn_hooks_after_d3d11_device(*outDevice);
+        dmn_hooks_after_d3d11_device(*outDevice, &args);
     return hr;
 }
 
@@ -373,7 +377,7 @@ DMN_MS_ABI int32_t D3D11CreateDeviceAndSwapChain(
         adapter, driverType, software, flags, featureLevels, numLevels,
         sdkVersion, swapChainDesc, outSwapChain, outDevice, outLevel, outContext);
     if (hr >= 0 && outDevice && *outDevice)
-        dmn_hooks_after_d3d11_device(*outDevice);
+        dmn_hooks_after_d3d11_device(*outDevice, nullptr);
     return hr;
 }
 

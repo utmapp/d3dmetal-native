@@ -659,3 +659,15 @@ heap_import_churn = executable('heap-import-churn-test',
   dependencies: [cocoa_deps, directx_native_hdr])
 test('heap-import-churn', heap_import_churn, env: ['DMN_LOG=warn'],
      is_parallel: false, timeout: 300)
+
+# Windowless: a released D3D11 device is parked and serves the next create
+# with the same arguments (D3DMetal never frees one, and its 256 MiB pool would
+# otherwise leak per device) -- state cleared, never one whose immediate
+# context is still held or whose queue does not drain.
+device_reuse = executable('device-reuse-test',
+  ['device_reuse_test.cpp', 'metal_alloc_size.mm'],
+  include_directories: test_native_inc,
+  link_with: dmn_lib,
+  dependencies: [cocoa_deps, directx_native_hdr])
+test('device-reuse', device_reuse, env: ['DMN_LOG=info'],
+     is_parallel: false, timeout: 120)

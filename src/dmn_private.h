@@ -118,9 +118,26 @@ extern "C" {
 /* Install the Metal device/heap swizzles (dmn_share_metal.mm). Must run before
  * D3DMetal is dlopen'd. Idempotent. */
 void dmn_share_install_swizzles(void);
+/* The D3D11CreateDevice arguments a device was made with. */
+struct dmn_d3d11_create_args {
+    const void* adapter;
+    uint32_t driver_type;
+    const void* software;
+    uint32_t flags;
+    const uint32_t* levels;
+    uint32_t nlevels;
+    uint32_t sdk;
+};
 /* Patch the shared-resource/fence vtables reachable from a freshly created
- * device. No-ops when the object is null. */
-void dmn_hooks_after_d3d11_device(void* device);
+ * device. No-ops when the object is null. `create_args` is null for a device
+ * that must never be reused (D3D11CreateDeviceAndSwapChain). */
+void dmn_hooks_after_d3d11_device(void* device,
+                                  const dmn_d3d11_create_args* create_args);
+/* Serve D3D11CreateDevice from a released device made with the same arguments
+ * (see "D3D11 device reuse" in dmn_com_hooks.cpp); 1 when served. */
+int dmn_hooks_reuse_d3d11_device(const dmn_d3d11_create_args* args,
+                                 void** outDevice, uint32_t* outLevel,
+                                 void** outContext);
 void dmn_hooks_after_d3d12_device(void* device);
 }
 

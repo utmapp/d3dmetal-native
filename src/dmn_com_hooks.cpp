@@ -4059,7 +4059,355 @@ extern "C" DmnQiRefTarget dmn_com_qi_ref_target(void* obj) {
     return probed < 0 ? DMN_QI_REF_RESULT : (DmnQiRefTarget)probed;
 }
 
-extern "C" void dmn_hooks_after_d3d11_device(void* device) {
+/* == D3D11 device reuse ====================================================
+ * D3DMetal never frees a D3D11 device: the final Release returns 0 and leaves
+ * the object, its command queue and its 256 MiB resource pool allocated
+ * (+256 MiB of MTLDevice.currentAllocatedSize per create/release, with or
+ * without this library). A process that creates a
+ * device per task -- a conformance suite's per-case device, a guest that
+ * recreates its device after every DEVICE_REMOVED -- grows by that much each
+ * time until the GPU runs out of memory, and a Metal out-of-memory fails the
+ * command buffers of every other Metal client on the machine with it.
+ *
+ * The released object is intact. A device made through D3D11CreateDevice
+ * therefore carries one reference of the library's, and when the caller's last one goes it is parked on that
+ * reference instead of being handed to a framework that may or may not free
+ * it; the next D3D11CreateDevice with the same adapter, driver type, flags,
+ * feature levels and SDK version gets it back, with its immediate context's
+ * state cleared and its queue drained, at the feature level it was created
+ * at. The device is never touched at a count of zero. Parking never crosses a
+ * process, and on the Neptune render server a process is one guest context,
+ * so a parked device can only return to the guest that released it.
+ *
+ * D3DMetal's children -- the immediate context included -- hold no reference
+ * on their device, so the last device reference going does not mean nobody
+ * can still reach it. A device whose immediate context is still referenced
+ * from outside (the device holds one reference of its own) is not parked: the
+ * next create would hand the same context to a second owner. Neither is a
+ * removed device. A parked device is served again only if nothing reached it
+ * since (a child's GetDevice takes a reference of its own) and its queue
+ * drains -- not with a context Wait on a fence that will never be signalled.
+ * Devices from D3D11CreateDeviceAndSwapChain are never parked.
+ *
+ * What a caller sets on the device itself goes with its owner, as it would
+ * with a new device: the private data it set is removed, and the exception
+ * mode, the immediate context's multithread protection and the DXGI frame
+ * latency and GPU thread priority go back to what the device was created
+ * with. A device with more private-data GUIDs than are tracked is not
+ * parked. */
+namespace {
+struct DevKey {
+    uint64_t luid; /* adapter LUID, 0 without an adapter */
+    uint32_t driver_type, flags, sdk, nlevels;
+    uint32_t levels[16];
+    bool operator==(const DevKey& o) const {
+        return luid == o.luid && driver_type == o.driver_type &&
+               flags == o.flags && sdk == o.sdk && nlevels == o.nlevels &&
+               std::memcmp(levels, o.levels, nlevels * sizeof(uint32_t)) == 0;
+    }
+};
+/* What the device was created with, of what a caller can change on it. */
+struct DevState {
+    UINT exception_mode = 0;
+    bool has_mt = false;
+    BOOL mt_protected = FALSE;
+    bool has_latency = false;
+    UINT latency = 0;
+    bool has_priority = false;
+    INT priority = 0;
+};
+/* Private-data GUIDs tracked per device; past this, it is not parked. */
+constexpr size_t kMaxDevPrivateData = 64;
+struct LiveDev {
+    DevKey key;
+    uint32_t level; /* the D3D_FEATURE_LEVEL it was created at */
+    DevState state;
+    std::vector<GUID> guids; /* private data the callers set on it */
+    bool untracked = false;  /* more than kMaxDevPrivateData of them */
+};
+struct ParkedDev {
+    LiveDev live;
+    ID3D11Device* dev;
+};
+/* Each one keeps its 256 MiB pool; past this many a released device is left
+ * to D3DMetal, which keeps it all the same. */
+constexpr size_t kMaxParkedDevices = 4;
+/* How long a reuse waits for the parked queue to drain before giving up on
+ * that device. */
+constexpr uint64_t kParkedDrainNs = 1000ull * 1000 * 1000;
+std::mutex g_devreuse_mtx;
+std::unordered_map<void*, LiveDev> g_live_devs; /* reusable devices only */
+std::vector<ParkedDev> g_parked_devs;
+
+bool dev_key_of(const dmn_d3d11_create_args* a, DevKey* out) {
+    if (!a || a->software || a->nlevels > 16 || (a->nlevels && !a->levels))
+        return false;
+    std::memset(out, 0, sizeof *out);
+    if (a->adapter) {
+        IDXGIAdapter* ad = nullptr;
+        if (FAILED(((IUnknown*)a->adapter)->QueryInterface(
+                __uuidof(IDXGIAdapter), (void**)&ad)) || !ad)
+            return false;
+        DXGI_ADAPTER_DESC desc{};
+        const HRESULT hr = ad->GetDesc(&desc);
+        ad->Release();
+        if (FAILED(hr))
+            return false;
+        out->luid = ((uint64_t)(uint32_t)desc.AdapterLuid.HighPart << 32) |
+                    desc.AdapterLuid.LowPart;
+    }
+    out->driver_type = a->driver_type;
+    out->flags = a->flags;
+    out->sdk = a->sdk;
+    out->nlevels = a->nlevels;
+    if (a->nlevels)
+        std::memcpy(out->levels, a->levels, a->nlevels * sizeof(uint32_t));
+    return true;
+}
+
+/* A device nobody else can reach through its immediate context, and that is
+ * not removed. */
+bool dev_parkable(ID3D11Device* dev) {
+    if (dev->GetDeviceRemovedReason() != S_OK)
+        return false;
+    ID3D11DeviceContext* ctx = nullptr;
+    dev->GetImmediateContext(&ctx);
+    if (!ctx)
+        return false;
+    return ctx->Release() <= 1; /* the device's own reference */
+}
+
+DevState dev_state_of(ID3D11Device* dev) {
+    DevState st;
+    st.exception_mode = dev->GetExceptionMode();
+    ID3D11DeviceContext* ctx = nullptr;
+    dev->GetImmediateContext(&ctx);
+    ID3D11Multithread* mt = nullptr;
+    if (ctx && SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11Multithread),
+                                             (void**)&mt)) && mt) {
+        st.has_mt = true;
+        st.mt_protected = mt->GetMultithreadProtected();
+        mt->Release();
+    }
+    if (ctx)
+        ctx->Release();
+    IDXGIDevice1* dx = nullptr;
+    if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice1), (void**)&dx)) &&
+        dx) {
+        st.has_latency = SUCCEEDED(dx->GetMaximumFrameLatency(&st.latency));
+        st.has_priority = SUCCEEDED(dx->GetGPUThreadPriority(&st.priority));
+        dx->Release();
+    }
+    return st;
+}
+
+
+/* Clear the parked context's state and wait for everything queued on it to
+ * finish. False when the queue does not drain in time. */
+bool dev_reset_context(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
+    ctx->ClearState();
+    D3D11_QUERY_DESC qd{};
+    qd.Query = D3D11_QUERY_EVENT;
+    ID3D11Query* q = nullptr;
+    if (FAILED(dev->CreateQuery(&qd, &q)) || !q)
+        return false;
+    ctx->End(q);
+    ctx->Flush();
+    const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    bool drained = false;
+    for (;;) {
+        BOOL done = FALSE;
+        if (ctx->GetData(q, &done, sizeof done, 0) == S_OK && done) {
+            drained = true;
+            break;
+        }
+        if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start > kParkedDrainNs)
+            break;
+        usleep(200);
+    }
+    q->Release();
+    return drained;
+}
+} // namespace
+
+ULONG STDMETHODCALLTYPE hook_d3d11_Release(ID3D11Device* This);
+DMN_HOOK_STATE(d3d11_Release);
+HRESULT STDMETHODCALLTYPE hook_d3d11_SetPrivateData(ID3D11Device* This,
+                                                    REFGUID guid, UINT size,
+                                                    const void* data);
+DMN_HOOK_STATE(d3d11_SetPrivateData);
+
+/* A private datum set on a reusable device is noted, for its removal when the
+ * device is served again. */
+void dev_note_private_data(ID3D11Device* dev, REFGUID guid) {
+    std::lock_guard<std::mutex> lk(g_devreuse_mtx);
+    auto it = g_live_devs.find((void*)dev);
+    if (it == g_live_devs.end())
+        return;
+    LiveDev& live = it->second;
+    for (const GUID& g : live.guids)
+        if (std::memcmp(&g, &guid, sizeof g) == 0)
+            return;
+    if (live.guids.size() == kMaxDevPrivateData)
+        live.untracked = true;
+    else
+        live.guids.push_back(guid);
+}
+
+HRESULT STDMETHODCALLTYPE hook_d3d11_SetPrivateData(ID3D11Device* This,
+                                                    REFGUID guid, UINT size,
+                                                    const void* data) {
+    auto orig = DMN_ORIG(d3d11_SetPrivateData, This);
+    if (!orig)
+        return E_FAIL;
+    if (data && size)
+        dev_note_private_data(This, guid);
+    return orig(This, guid, size, data);
+}
+
+HRESULT STDMETHODCALLTYPE hook_d3d11_SetPrivateDataInterface(
+        ID3D11Device* This, REFGUID guid, const IUnknown* data);
+DMN_HOOK_STATE(d3d11_SetPrivateDataInterface);
+HRESULT STDMETHODCALLTYPE hook_d3d11_SetPrivateDataInterface(
+        ID3D11Device* This, REFGUID guid, const IUnknown* data) {
+    auto orig = DMN_ORIG(d3d11_SetPrivateDataInterface, This);
+    if (!orig)
+        return E_FAIL;
+    if (data)
+        dev_note_private_data(This, guid);
+    return orig(This, guid, data);
+}
+
+/* Give a parked device back as created: the private data its last owner set
+ * removed, and the settings it changed restored. */
+void dev_restore(ID3D11Device* dev, ID3D11DeviceContext* ctx,
+                 const LiveDev& live) {
+    /* A zero-sized datum removes the one of that GUID. */
+    auto set_data = DMN_ORIG(d3d11_SetPrivateData, dev);
+    for (const GUID& g : live.guids)
+        if (set_data)
+            set_data(dev, g, 0, nullptr);
+    const DevState& st = live.state;
+    dev->SetExceptionMode(st.exception_mode);
+    ID3D11Multithread* mt = nullptr;
+    if (st.has_mt && SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11Multithread),
+                                                   (void**)&mt)) && mt) {
+        mt->SetMultithreadProtected(st.mt_protected);
+        mt->Release();
+    }
+    IDXGIDevice1* dx = nullptr;
+    if ((st.has_latency || st.has_priority) &&
+        SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice1), (void**)&dx)) &&
+        dx) {
+        if (st.has_latency)
+            dx->SetMaximumFrameLatency(st.latency);
+        if (st.has_priority)
+            dx->SetGPUThreadPriority(st.priority);
+        dx->Release();
+    }
+}
+
+/* Nobody reached the parked device or its immediate context since it was
+ * parked: the device holds only the library's reference, the context only
+ * the device's and the one `ctx` was just handed with. */
+bool dev_unreached(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
+    dev->AddRef();
+    const ULONG n = DMN_ORIG(d3d11_Release, dev)(dev);
+    ctx->AddRef();
+    const ULONG c = ctx->Release();
+    return n == 1 && c <= 2;
+}
+ULONG STDMETHODCALLTYPE hook_d3d11_Release(ID3D11Device* This) {
+    auto orig = DMN_ORIG(d3d11_Release, This);
+    const ULONG n = orig(This);
+    if (n != 1)
+        return n;
+    /* One left: on a live reusable device that is the library's own, and
+     * the caller has just let go of its last. */
+    LiveDev live;
+    {
+        std::lock_guard<std::mutex> lk(g_devreuse_mtx);
+        auto it = g_live_devs.find((void*)This);
+        if (it == g_live_devs.end())
+            return n;
+        live = it->second;
+        g_live_devs.erase(it);
+    }
+    if (live.untracked || !dev_parkable(This)) {
+        DMN_INFO("hooks: device %p released while removed, with its "
+                 "immediate context still held or with untracked private "
+                 "data; not parked", (void*)This);
+        orig(This);
+        return 0;
+    }
+    bool parked = false;
+    {
+        std::lock_guard<std::mutex> lk(g_devreuse_mtx);
+        if (g_parked_devs.size() < kMaxParkedDevices) {
+            g_parked_devs.push_back({std::move(live), This});
+            parked = true;
+            DMN_INFO("hooks: device %p released: parked for reuse (%zu "
+                     "parked)", (void*)This, g_parked_devs.size());
+        }
+    }
+    if (!parked)
+        orig(This);
+    return 0;
+}
+
+extern "C" int dmn_hooks_reuse_d3d11_device(const dmn_d3d11_create_args* args,
+                                            void** outDevice, uint32_t* outLevel,
+                                            void** outContext) {
+    DevKey key;
+    if (!outDevice || !dev_key_of(args, &key))
+        return 0;
+    for (;;) {
+        ParkedDev parked{};
+        {
+            std::lock_guard<std::mutex> lk(g_devreuse_mtx);
+            size_t i = 0;
+            while (i < g_parked_devs.size() &&
+                   !(g_parked_devs[i].live.key == key))
+                i++;
+            if (i == g_parked_devs.size())
+                return 0;
+            parked = std::move(g_parked_devs[i]);
+            g_parked_devs.erase(g_parked_devs.begin() + (ptrdiff_t)i);
+        }
+        ID3D11DeviceContext* ctx = nullptr;
+        parked.dev->GetImmediateContext(&ctx);
+        if (!ctx || !dev_unreached(parked.dev, ctx) ||
+            !dev_reset_context(parked.dev, ctx)) {
+            DMN_WARN("hooks: parked device %p was reached again or did not "
+                     "drain; dropping it", (void*)parked.dev);
+            if (ctx)
+                ctx->Release();
+            DMN_ORIG(d3d11_Release, parked.dev)(parked.dev); /* the library's */
+            continue;
+        }
+        dev_restore(parked.dev, ctx, parked.live);
+        parked.live.guids.clear();
+        parked.dev->AddRef(); /* the caller's; the library keeps its own */
+        const uint32_t level = parked.live.level;
+        {
+            std::lock_guard<std::mutex> lk(g_devreuse_mtx);
+            g_live_devs[(void*)parked.dev] = std::move(parked.live);
+        }
+        if (outContext)
+            *outContext = ctx;
+        else
+            ctx->Release();
+        *outDevice = parked.dev;
+        if (outLevel)
+            *outLevel = level;
+        DMN_INFO("hooks: device %p reused for D3D11CreateDevice (feature level "
+                 "0x%x)", (void*)parked.dev, level);
+        return 1;
+    }
+}
+
+extern "C" void dmn_hooks_after_d3d11_device(
+        void* device, const dmn_d3d11_create_args* create_args) {
     if (!device)
         return;
     auto* dev = reinterpret_cast<IUnknown*>(device);
@@ -4067,6 +4415,20 @@ extern "C" void dmn_hooks_after_d3d11_device(void* device) {
     ID3D11Device* d0 = nullptr;
     if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D11Device),
                                       reinterpret_cast<void**>(&d0))) && d0) {
+        DMN_PATCH(d0, ID3D11Device, Release, d3d11_Release);
+        DMN_PATCH(d0, ID3D11Device, SetPrivateData, d3d11_SetPrivateData);
+        DMN_PATCH(d0, ID3D11Device, SetPrivateDataInterface,
+                  d3d11_SetPrivateDataInterface);
+        DevKey key;
+        if (dev_key_of(create_args, &key)) {
+            LiveDev live;
+            live.key = key;
+            live.level = (uint32_t)d0->GetFeatureLevel();
+            live.state = dev_state_of(d0);
+            d0->AddRef(); /* the library's: see "D3D11 device reuse" */
+            std::lock_guard<std::mutex> lk(g_devreuse_mtx);
+            g_live_devs[(void*)d0] = std::move(live);
+        }
         DMN_PATCH(d0, ID3D11Device, CreateTexture2D, d3d11_CreateTexture2D);
         DMN_PATCH(d0, ID3D11Device, CreateTexture1D, d3d11_CreateTexture1D);
         DMN_PATCH(d0, ID3D11Device, CreateTexture3D, d3d11_CreateTexture3D);
