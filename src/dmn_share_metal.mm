@@ -1838,6 +1838,23 @@ void residency_sweep_locked(uint64_t now) {
     }
 }
 
+/* The sweep's turn at a commit. Every command buffer is committed, whatever
+ * encoders it holds, while the declaration path above only runs for render
+ * and compute encoders: a process whose work is all blits (staging copies)
+ * would otherwise never sweep, and every dead member would stay in the set,
+ * mapping and all. Run after residency_cb_committed, so the buffer being
+ * committed is inside the barrier of anything first seen dead here. */
+void residency_commit_tick(void) {
+    if (g_res_mode.load(std::memory_order_relaxed) != 1)
+        return;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now < g_next_tick_ns.load(std::memory_order_acquire))
+        return;
+    std::lock_guard<std::mutex> lk(g_sub_lock);
+    g_next_tick_ns.store(now + kTickNs, std::memory_order_release);
+    residency_sweep_locked(now);
+}
+
 void sub_resource_track(id res, bool sparse) {
     if (!res)
         return;
@@ -2119,6 +2136,7 @@ void ensure_texture_class_swizzled(id tex) {
  * would stall the barrier -- and every removal behind it -- forever. */
 void swz_cb_commit(id self, SEL _cmd) {
     residency_cb_committed((id<MTLCommandBuffer>)self);
+    residency_commit_tick();
     IMP orig = lookup_orig(object_getClass(self), _cmd);
     if (orig)
         ((void (*)(id, SEL))orig)(self, _cmd);

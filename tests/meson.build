@@ -648,3 +648,14 @@ heap_import_pool = executable('heap-import-pool-test',
   dependencies: [cocoa_deps, directx_native_hdr])
 test('heap-import-pool', heap_import_pool, env: ['DMN_LOG=warn'],
      is_parallel: false, timeout: 300)
+
+# Windowless: imported heaps recycled by a workload that only copies give
+# their windows back -- the device returns to its baseline footprint -- while
+# a live import keeps reading its own bytes.
+heap_import_churn = executable('heap-import-churn-test',
+  ['heap_import_churn_test.cpp', 'metal_alloc_size.mm'],
+  include_directories: [test_native_inc, include_directories('../src')],
+  link_with: dmn_lib,
+  dependencies: [cocoa_deps, directx_native_hdr])
+test('heap-import-churn', heap_import_churn, env: ['DMN_LOG=warn'],
+     is_parallel: false, timeout: 300)
