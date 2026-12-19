@@ -19,6 +19,13 @@
  *  5. Validation refuses: unaligned offset, window past EOF, zero/huge size,
  *     non-heap iid, non-device object, texture placements, out-of-window
  *     placements — and none of it leaks an fd (poll, D3DMetal defers).
+ *  6. Two LIVE shm objects that carry the same name (each unlinked at once,
+ *     as anon_file does; a sandboxed creator has only 16 random bits of name)
+ *     import as two heaps over their OWN pages: the alias cache must not hand
+ *     the second import the first one's buffer.
+ *  7. Churn: 600 short-lived shm objects imported and released (one cache
+ *     entry each, so dead entries are swept several times), then a fresh
+ *     import still aliases its own pages.
  *
  * Prints "HEAPIMP: PASS" and exits 0 on success.
  */
@@ -27,7 +34,9 @@
 #include <cstdio>
 #include <cstring>
 
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <d3d12.h>
@@ -319,6 +328,113 @@ int main() {
                "out-of-window placement accepted");
     }
     printf("HEAPIMP: validation refusals ok\n");
+
+    /* 6) Same name, two live objects. */
+    {
+        const char* nm = "/dmn-heapimp-samename";
+        shm_unlink(nm);
+        int sfd[2];
+        void* smap[2];
+        Com<ID3D12Heap> sheap[2];
+        Com<ID3D12Resource> sbuf[2];
+        for (int i = 0; i < 2; i++) {
+            sfd[i] = shm_open(nm, O_CREAT | O_EXCL | O_RDWR, 0600);
+            EXPECT(sfd[i] >= 0, "shm_open(same name) failed");
+            shm_unlink(nm);
+            EXPECT(ftruncate(sfd[i], (off_t)kImpOff) == 0, "ftruncate failed");
+            smap[i] = mmap(nullptr, (size_t)kImpOff, PROT_READ | PROT_WRITE,
+                           MAP_SHARED, sfd[i], 0);
+            EXPECT(smap[i] != MAP_FAILED, "mmap(same-name shm) failed");
+            CK(dmn_open_existing_heap_from_fd(dev.ptr(), sfd[i], 0, kImpOff,
+                                              (uint32_t)D3D12_HEAP_TYPE_UPLOAD, 0,
+                                              &kIidHeap, (void**)&sheap[i]),
+               "dmn_open_existing_heap_from_fd(same name)");
+            CK(dev->CreatePlacedResource(sheap[i].ptr(), 0, &rd,
+                                         D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                         __uuidof(ID3D12Resource), (void**)&sbuf[i]),
+               "CreatePlacedResource(same name)");
+            fill_pattern(smap[i], kBufSize, 0x5A3E0000u + (uint32_t)i);
+        }
+        for (int i = 0; i < 2; i++) {
+            EXPECT(gpu.copy(readback.ptr(), sbuf[i].ptr(), kBufSize),
+                   "copy out (same name) failed");
+            void* rb = nullptr;
+            D3D12_RANGE all{0, (SIZE_T)kBufSize};
+            CK(readback->Map(0, &all, &rb), "Map(readback same name)");
+            const bool own = check_pattern(rb, kBufSize, 0x5A3E0000u + (uint32_t)i);
+            D3D12_RANGE none{0, 0};
+            readback->Unmap(0, &none);
+            EXPECT(own, "an import of a second shm object with the same name "
+                        "reads the first object's pages (alias cache keyed on "
+                        "the name alone)");
+        }
+        for (int i = 0; i < 2; i++) {
+            sbuf[i] = nullptr;
+            sheap[i] = nullptr;
+            munmap(smap[i], (size_t)kImpOff);
+            close(sfd[i]);
+        }
+        printf("HEAPIMP: same-name shm objects import independently\n");
+    }
+
+    /* 7) Churn past the alias caches' sweep threshold. D3DMetal releases
+     * imported heaps (and the fd dups they hold) lazily, so lift the default
+     * soft fd limit of 256 for the burst. */
+    {
+        struct rlimit rl;
+        if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < 4096) {
+            rl.rlim_cur = rl.rlim_max < 4096 ? rl.rlim_max : 4096;
+            setrlimit(RLIMIT_NOFILE, &rl);
+        }
+        constexpr uint64_t kChurnSize = 64 * 1024;
+        D3D12_RESOURCE_DESC cd = buf_desc(kChurnSize);
+        for (int i = 0; i < 600; i++) {
+            const int cfd = dmn_share_anon_file((size_t)kChurnSize);
+            EXPECT(cfd >= 0, "dmn_share_anon_file (churn) failed");
+            Com<ID3D12Heap> ch;
+            CK(dmn_open_existing_heap_from_fd(dev.ptr(), cfd, 0, kChurnSize,
+                                              (uint32_t)D3D12_HEAP_TYPE_UPLOAD, 0,
+                                              &kIidHeap, (void**)&ch),
+               "dmn_open_existing_heap_from_fd(churn)");
+            Com<ID3D12Resource> cb;
+            CK(dev->CreatePlacedResource(ch.ptr(), 0, &cd,
+                                         D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                         __uuidof(ID3D12Resource), (void**)&cb),
+               "CreatePlacedResource(churn)");
+            cb = nullptr;
+            ch = nullptr;
+            close(cfd);
+        }
+        const int cfd = dmn_share_anon_file((size_t)kChurnSize);
+        EXPECT(cfd >= 0, "dmn_share_anon_file (after churn) failed");
+        void* cmap = mmap(nullptr, (size_t)kChurnSize, PROT_READ | PROT_WRITE,
+                          MAP_SHARED, cfd, 0);
+        EXPECT(cmap != MAP_FAILED, "mmap (after churn) failed");
+        Com<ID3D12Heap> ch;
+        CK(dmn_open_existing_heap_from_fd(dev.ptr(), cfd, 0, kChurnSize,
+                                          (uint32_t)D3D12_HEAP_TYPE_UPLOAD, 0,
+                                          &kIidHeap, (void**)&ch),
+           "dmn_open_existing_heap_from_fd(after churn)");
+        Com<ID3D12Resource> cb;
+        CK(dev->CreatePlacedResource(ch.ptr(), 0, &cd,
+                                     D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                     __uuidof(ID3D12Resource), (void**)&cb),
+           "CreatePlacedResource(after churn)");
+        fill_pattern(cmap, kChurnSize, 0xC4D2C4D2u);
+        EXPECT(gpu.copy(readback.ptr(), cb.ptr(), kChurnSize), "copy out (after churn) failed");
+        void* rb = nullptr;
+        D3D12_RANGE all{0, (SIZE_T)kChurnSize};
+        CK(readback->Map(0, &all, &rb), "Map(readback after churn)");
+        const bool own = check_pattern(rb, kChurnSize, 0xC4D2C4D2u);
+        D3D12_RANGE none{0, 0};
+        readback->Unmap(0, &none);
+        EXPECT(own, "an import after cache churn does not alias its own pages");
+        cb = nullptr;
+        ch = nullptr;
+        munmap(cmap, (size_t)kChurnSize);
+        close(cfd);
+        printf("HEAPIMP: 600-object churn ok, cache still aliases correctly\n");
+    }
 
     /* Teardown; every import-owned fd must come back (D3DMetal defers some
      * destruction, so poll). The caller's own fd + mmap go last. */
